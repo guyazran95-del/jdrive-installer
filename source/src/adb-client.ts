@@ -783,7 +783,7 @@ const HAB_PROBE_ASSET = "hab-probe";
 const HAB_PROBE_REMOTE = "/data/local/tmp/jdhab";
 const HAB_PROBE_OUT = "/data/local/tmp/jdrive-hab-probe.txt";
 const HAB_PROBE_RUN = "/data/local/tmp/jdrive-hab-probe-run.txt";
-const JCONFIG_MARK = "/data/local/tmp/jdrive-jconfig-disabled";
+const JCONFIG_STATE = "/data/local/tmp/jdrive-jconfig-state";
 const JCONFIG_PKG = "com.frodrigues.jconfig";
 export const JDRIVE_PKG = "com.azran.jdrive";
 export const JDRIVE_MAIN = "com.azran.jdrive/.ui.MainActivity";
@@ -802,10 +802,19 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
   });
 }
 
+/**
+ * adb's `exec:` service receives argv joined with plain spaces (no quoting), so a script passed as
+ * ["sh","-c",script] would be re-split by the outer shell (first line mangled, `then` errors, `am`/`pm`
+ * run without arguments). Always single-quote the script ourselves.
+ */
+function shArgs(script: string): string[] {
+  return ["sh", "-c", `'${script.replace(/'/g, `'\\''`)}'`];
+}
+
 /** shellText with a hard timeout; returns "[timeout…]" text instead of throwing. */
 async function shellSafe(session: CarSession, script: string, ms = 20000): Promise<string> {
   try {
-    return await withTimeout(shellText(session, ["sh", "-c", script]), ms, script.slice(0, 40));
+    return await withTimeout(shellText(session, shArgs(script)), ms, script.slice(0, 40));
   } catch (error) {
     if (looksLikeDisconnect(error)) throw error;
     return `[${errorMessage(error)}]`;
@@ -847,22 +856,39 @@ export interface ProbeControl {
   stopRequested: boolean;
 }
 
-/** Re-enables JConfig if an earlier probe run disabled it and never got to restore it. */
-export async function restoreJConfig(session: CarSession): Promise<string> {
-  return shellSafe(
-    session,
-    `if [ -f '${JCONFIG_MARK}' ]; then pm enable --user 0 '${JCONFIG_PKG}' 2>&1; pm enable '${JCONFIG_PKG}' 2>&1; rm -f '${JCONFIG_MARK}'; echo "JConfig re-enabled"; else echo "JConfig was not disabled by us"; fi
-pm list packages -d 2>/dev/null | grep -c jconfig | sed 's/^/disabled-jconfig-count=/'`,
-    15000,
-  );
+const JC = JCONFIG_PKG;
+const JC_SVC = `${JCONFIG_PKG}/com.frodrigues.jconfig.services.DvrRecordingService`;
+
+/** Puts back everything the probe changed for JConfig (appops modes, deviceidle whitelist). Safe to call any time. */
+export async function restoreJConfig(session: CarSession, log?: (t: string) => void): Promise<string> {
+  const note = (t: string) => log?.(t);
+  const raw = await shellSafe(session, `cat '${JCONFIG_STATE}' 2>/dev/null || echo NOSTATE`, 10000);
+  note(`$ cat ${JCONFIG_STATE}\n${raw.trim()}`);
+  if (/NOSTATE/.test(raw)) return "JConfig: nothing to restore";
+  const wl = /WL=1/.test(raw);
+  const mode = (key: string) => raw.match(new RegExp(`${key}=.*?:\\s*(\\w+)`))?.[1] ?? "default";
+  const cmds = [
+    `cmd appops set ${JC} RUN_IN_BACKGROUND ${mode("O1")} 2>&1`,
+    `cmd appops set ${JC} RUN_ANY_IN_BACKGROUND ${mode("O2")} 2>&1`,
+    wl ? `cmd deviceidle whitelist +${JC} 2>&1` : `echo "deviceidle: was not whitelisted, nothing to restore"`,
+    `rm -f '${JCONFIG_STATE}'`,
+    `echo "--- state now ---"`,
+    `cmd appops get ${JC} RUN_IN_BACKGROUND 2>&1 | head -1`,
+    `cmd appops get ${JC} RUN_ANY_IN_BACKGROUND 2>&1 | head -1`,
+  ];
+  const out = await shellSafe(session, cmds.join("\n"), 20000);
+  note(`$ restore JConfig settings\n${out.trim()}`);
+  return `JConfig restored: ${out.trim().replace(/\n/g, " | ")}`;
 }
 
 /**
- * HAB probe, v10. Never blocks the page:
- *  - JConfig is force-stopped; if its :camera process comes back it is disabled for the duration and ALWAYS re-enabled.
- *  - The native probe runs in the background on the car with per-stage and global timeouts.
- *  - Output is polled every second with short, individually time-limited commands and streamed through [onLog].
- *  - The returned text contains whatever was collected, even when stopped early or on error.
+ * HAB probe, v11. Never blocks the page:
+ *  - JConfig is stopped as hard as possible WITHOUT disabling it (pm disable-user is refused: protected package).
+ *    Temporary changes (appops RUN_*_IN_BACKGROUND=ignore, deviceidle whitelist) are restored in a finally block.
+ *  - If JConfig's :camera still holds the channel, the probe runs anyway and reports each MMID as open/free/busy.
+ *  - The native probe runs in the background with per-stage and global timeouts.
+ *  - Output is polled every second with short, time-limited commands and streamed through [onLog],
+ *    with "still running Ns" lines. Every command's raw output is written to the log.
  */
 export async function runHabProtocolProbe(
   session: CarSession,
@@ -874,7 +900,7 @@ export async function runHabProtocolProbe(
 ): Promise<string> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB protocol probe (WebUSB installer v10)",
+    "JDrive HAB protocol probe (WebUSB installer v11)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -886,43 +912,61 @@ export async function runHabProtocolProbe(
   ];
   const emit = (t: string) => { lines.push(t); onLog?.(lines.join("\n")); };
   const stopped = () => Boolean(control?.stopRequested);
-  let disabledJConfig = false;
+  /** Runs a script on the car and logs the command plus its full raw output. */
+  const run = async (title: string, script: string, ms = 20000): Promise<string> => {
+    const out = await shellSafe(session, script, ms);
+    emit(`$ ${title}\n${out.trimEnd() || "(no output)"}`);
+    return out;
+  };
+  const jcPids = async (): Promise<string> =>
+    run("pidof JConfig", `echo "camera_pid=$(pidof ${JC}:camera 2>/dev/null || echo none)"\necho "main_pid=$(pidof ${JC} 2>/dev/null || echo none)"\nps -A 2>/dev/null | grep -E 'frodrigues|jconfig' || echo "(no jconfig process in ps)"`, 10000);
+  let touched = false;
+  const t0 = Date.now();
 
   try {
     onStatus?.("מנקים מצב קודם ועוצרים את JConfig…");
     emit("===== restore stale state =====");
-    emit((await restoreJConfig(session)).trim());
+    emit(await restoreJConfig(session, emit));
 
-    emit("===== stop JConfig =====");
-    emit((await shellSafe(session, `ps -A 2>/dev/null | grep -E 'frodrigues|jconfig' || echo "(jconfig not running)"`, 8000)).trim());
-    for (let attempt = 1; attempt <= 3 && !stopped(); attempt++) {
-      const out = await shellSafe(
-        session,
-        `am stopservice -n '${JCONFIG_PKG}/.services.DvrRecordingService' 2>&1 | head -2
-am force-stop '${JCONFIG_PKG}' 2>&1
+    emit("===== stop JConfig (without disabling it) =====");
+    await jcPids();
+    // Remember what we are about to change, so it can always be restored.
+    const st = await run(
+      "save JConfig state",
+      `WL=0; dumpsys deviceidle whitelist 2>/dev/null | grep -q '${JC}' && WL=1
+O1=$(cmd appops get ${JC} RUN_IN_BACKGROUND 2>&1 | head -1)
+O2=$(cmd appops get ${JC} RUN_ANY_IN_BACKGROUND 2>&1 | head -1)
+{ echo "WL=$WL"; echo "O1=$O1"; echo "O2=$O2"; } > '${JCONFIG_STATE}'
+cat '${JCONFIG_STATE}'`,
+      15000,
+    );
+    touched = /WL=/.test(st);
+    await run(
+      "block JConfig background (temporary)",
+      `cmd appops set ${JC} RUN_ANY_IN_BACKGROUND ignore 2>&1
+cmd appops set ${JC} RUN_IN_BACKGROUND ignore 2>&1
+cmd deviceidle whitelist -${JC} 2>&1
+am set-inactive ${JC} true 2>&1`,
+      15000,
+    );
+    let camGone = false;
+    for (let attempt = 1; attempt <= 4 && !stopped(); attempt++) {
+      await run(
+        `stop attempt ${attempt}`,
+        `am stopservice -n ${JC_SVC} 2>&1
+am force-stop ${JC} 2>&1
+am make-uid-idle ${JC} 2>&1
+am kill ${JC} 2>&1
+for p in $(pidof ${JC}:camera 2>/dev/null) $(pidof ${JC} 2>/dev/null); do kill -9 $p 2>&1; done
 sleep 1
-echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"
-echo "main_pid=$(pidof '${JCONFIG_PKG}' 2>/dev/null || echo none)"`,
-        12000,
-      );
-      emit(`force-stop attempt ${attempt}: ${out.trim().replace(/\n/g, " | ")}`);
-      if (/camera_pid=none/.test(out)) break;
-      if (attempt === 3 && !/camera_pid=none/.test(out)) {
-        emit("JConfig :camera keeps coming back; disabling the package temporarily (it will be re-enabled automatically)");
-        const dis = await shellSafe(
-          session,
-          `echo 1 > '${JCONFIG_MARK}'
-pm disable-user --user 0 '${JCONFIG_PKG}' 2>&1
-am force-stop '${JCONFIG_PKG}' 2>&1
-for p in $(pidof '${JCONFIG_PKG}:camera' '${JCONFIG_PKG}' 2>/dev/null); do kill -9 $p 2>/dev/null; done
-sleep 1
-echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"`,
-          15000,
-        );
-        disabledJConfig = true;
-        emit(dis.trim());
-      }
+echo "camera_pid=$(pidof ${JC}:camera 2>/dev/null || echo none)"`,
+        20000,
+      ).then((o) => { camGone = /camera_pid=none/.test(o); });
+      if (camGone) break;
     }
+    emit(camGone
+      ? "JConfig :camera is stopped."
+      : "JConfig :camera is STILL alive (protected package). Running the probe anyway: busy channels will show as TIMEOUT, free ones as open.");
 
     if (stopped()) {
       emit("stopped by user before the probe started");
@@ -933,7 +977,7 @@ echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"`,
     try {
       const bytes = await withTimeout(loadHabProbeBinary(), 30000, "fetch hab-probe");
       await withTimeout(pushBytes(session, HAB_PROBE_REMOTE, bytes, 0o755), 30000, "push hab-probe");
-      emit(`pushed hab-probe (${bytes.byteLength} bytes)`);
+      emit(`pushed hab-probe (${bytes.byteLength} bytes) to ${HAB_PROBE_REMOTE}`);
     } catch (error) {
       if (looksLikeDisconnect(error)) throw error;
       emit(`PUSH FAILED: ${errorMessage(error)}`);
@@ -941,36 +985,48 @@ echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"`,
     }
 
     onStatus?.("מריצים את הבדיקה ברקע ברכב (מוגבלת בזמן, עד כ־40 שניות)…");
-    const start = await shellSafe(
-      session,
-      `chmod 755 '${q(HAB_PROBE_REMOTE)}' 2>/dev/null
+    emit("===== probe =====");
+    await run(
+      "launch probe in background",
+      `chmod 755 '${q(HAB_PROBE_REMOTE)}' 2>&1
 rm -f '${q(HAB_PROBE_OUT)}' '${q(HAB_PROBE_RUN)}'
 for p in $(pidof jdhab 2>/dev/null); do kill -9 $p 2>/dev/null; done
-T=""; command -v timeout >/dev/null 2>&1 && T="timeout -s KILL 75"
+T=""
+if timeout -s KILL 5 true 2>/dev/null; then T="timeout -s KILL 75"; fi
+echo "timeout wrapper: [$T]"
 ( $T '${q(HAB_PROBE_REMOTE)}' > '${q(HAB_PROBE_RUN)}' 2>&1 < /dev/null & )
 sleep 1
-if ! pidof jdhab >/dev/null 2>&1 && ! grep -q "probe v10" '${q(HAB_PROBE_RUN)}' 2>/dev/null; then
-  echo "direct exec did not start; trying linker64"
+if ! pidof jdhab >/dev/null 2>&1 && ! grep -q "probe v1" '${q(HAB_PROBE_RUN)}' 2>/dev/null; then
+  echo "direct exec did not start (run file: $(head -c 200 '${q(HAB_PROBE_RUN)}' 2>/dev/null)); trying linker64"
   ( $T /system/bin/linker64 '${q(HAB_PROBE_REMOTE)}' > '${q(HAB_PROBE_RUN)}' 2>&1 < /dev/null & )
   sleep 1
 fi
+echo "alive=$(pidof jdhab >/dev/null 2>&1 && echo yes || echo no)"
 echo started`,
-      12000,
+      15000,
     );
-    emit("===== probe =====");
-    emit(`launcher: ${start.trim().replace(/\n/g, " | ")}`);
 
-    // Poll the output file; every poll is short and time-limited.
+    // Poll the output file; each poll is short and time-limited, and the log always shows progress.
     const base = lines.slice();
-    const deadline = Date.now() + 100_000;
+    const pollStart = Date.now();
+    const deadline = pollStart + 100_000;
     let failures = 0;
     let lastBody = "";
+    let polls = 0;
+    const render = (body: string, tail: string) => {
+      lines.length = 0;
+      lines.push(...base, body.trimEnd(), tail);
+      onLog?.(lines.join("\n"));
+    };
+    let finishedNormally = false;
     while (Date.now() < deadline) {
-      if (stopped()) { emit("stopped by user"); break; }
+      if (stopped()) { render(lastBody, "stopped by user"); break; }
+      polls += 1;
+      const secs = Math.round((Date.now() - pollStart) / 1000);
       let out = "";
       try {
         out = await withTimeout(
-          shellText(session, ["sh", "-c", `cat '${q(HAB_PROBE_RUN)}' 2>/dev/null; echo "__ALIVE=$(pidof jdhab >/dev/null 2>&1 && echo 1 || echo 0)"`]),
+          shellText(session, shArgs(`cat '${q(HAB_PROBE_RUN)}' 2>/dev/null\necho "__ALIVE=$(pidof jdhab >/dev/null 2>&1 && echo 1 || echo 0)"`)),
           6000,
           "poll",
         );
@@ -978,42 +1034,47 @@ echo started`,
       } catch (error) {
         if (looksLikeDisconnect(error)) throw error;
         failures += 1;
-        if (failures >= 5) { emit("ADB stopped answering; giving up polling"); break; }
+        render(lastBody, `[still running ${secs}s — poll ${polls} failed: ${errorMessage(error)}]`);
+        if (failures >= 6) { emit("ADB stopped answering; giving up polling"); break; }
         await new Promise((r) => setTimeout(r, 1000));
         continue;
       }
       const m = out.match(/__ALIVE=(\d)/);
       const alive = m ? m[1] === "1" : false;
       const body = out.replace(/__ALIVE=\d\s*$/, "");
-      if (body !== lastBody) {
-        lastBody = body;
-        lines.length = 0;
-        lines.push(...base, body.trimEnd());
-        onLog?.(lines.join("\n"));
-      }
-      if (!alive) break;
+      lastBody = body;
+      if (!alive) { finishedNormally = true; render(body, `[probe finished after ${secs}s]`); break; }
+      render(body, `[still running ${secs}s, ${body.split("\n").length - 1} output lines]`);
       await new Promise((r) => setTimeout(r, 1000));
     }
+    if (!finishedNormally && !stopped()) emit("[poll deadline reached; probe may still be running. It is killed in cleanup]");
     lines.length = 0;
     lines.push(...base, lastBody.trimEnd());
+    // Per-MMID summary for quick reading.
+    const summary: string[] = [];
+    for (const mm of [201, 202, 203, 204]) {
+      const sect = lastBody.split(`--- MMID ${mm}`)[1]?.split("--- MMID")[0] ?? "";
+      if (!sect) { summary.push(`MMID ${mm}: not reached`); continue; }
+      if (/TIMEOUT after/.test(sect)) summary.push(`MMID ${mm}: BUSY (VC_OPEN/RECV blocked, timed out)`);
+      else if (/RECV ok/.test(sect)) summary.push(`MMID ${mm}: OPEN + FRAME HEADER OK`);
+      else if (/VC_OPEN ok/.test(sect)) summary.push(`MMID ${mm}: OPEN ok, RECV failed/empty`);
+      else if (/VC_OPEN failed/.test(sect)) summary.push(`MMID ${mm}: VC_OPEN failed (${(sect.match(/VC_OPEN failed errno=\d+ \([^)]*\)/) || [""])[0]})`);
+      else summary.push(`MMID ${mm}: unknown`);
+    }
+    lines.push("", "===== summary =====", ...summary, `total time: ${Math.round((Date.now() - t0) / 1000)}s`);
     return lines.join("\n") + "\n";
   } catch (error) {
     emit(`ERROR: ${errorMessage(error)}`);
     return lines.join("\n") + "\n";
   } finally {
-    // Always: kill the probe and give JConfig back.
+    // Always: kill the probe and put JConfig's settings back.
     try {
-      const tail = await shellSafe(
-        session,
-        `for p in $(pidof jdhab 2>/dev/null); do kill -9 $p 2>/dev/null; done
-cat '${q(HAB_PROBE_RUN)}' 2>/dev/null | tail -n 5 >/dev/null
-if [ -f '${JCONFIG_MARK}' ]; then pm enable --user 0 '${JCONFIG_PKG}' 2>&1; pm enable '${JCONFIG_PKG}' 2>&1; rm -f '${JCONFIG_MARK}'; echo "JConfig re-enabled"; fi
-echo "jconfig_disabled_now=$(pm list packages -d 2>/dev/null | grep -c jconfig)"`,
-        15000,
-      );
-      emit(`===== cleanup =====\n${tail.trim()}${disabledJConfig ? "\n(JConfig was disabled during the probe and has been re-enabled)" : ""}`);
+      emit("===== cleanup =====");
+      await run("kill probe", `for p in $(pidof jdhab 2>/dev/null); do kill -9 $p 2>&1; done\necho "jdhab alive=$(pidof jdhab >/dev/null 2>&1 && echo yes || echo no)"`, 10000);
+      if (touched) emit(await restoreJConfig(session, emit));
+      await run("restore JConfig activity", `am set-inactive ${JC} false 2>&1\necho done`, 10000);
     } catch (error) {
-      emit(`cleanup error: ${errorMessage(error)} - open the installer again and press "שחזר JConfig"`);
+      emit(`cleanup error: ${errorMessage(error)} — open the installer again and press "שחזר JConfig"`);
     }
     onLog?.(lines.join("\n"));
   }
