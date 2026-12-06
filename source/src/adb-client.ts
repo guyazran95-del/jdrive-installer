@@ -807,12 +807,12 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
  * ["sh","-c",script] would be re-split by the outer shell (first line mangled, `then` errors, `am`/`pm`
  * run without arguments). Always single-quote the script ourselves.
  */
-function shArgs(script: string): string[] {
+export function shArgs(script: string): string[] {
   return ["sh", "-c", `'${script.replace(/'/g, `'\\''`)}'`];
 }
 
 /** shellText with a hard timeout; returns "[timeout…]" text instead of throwing. */
-async function shellSafe(session: CarSession, script: string, ms = 20000): Promise<string> {
+export async function shellSafe(session: CarSession, script: string, ms = 20000): Promise<string> {
   try {
     return await withTimeout(shellText(session, shArgs(script)), ms, script.slice(0, 40));
   } catch (error) {

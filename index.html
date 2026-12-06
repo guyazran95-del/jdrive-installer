@@ -11,8 +11,8 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-Cl5RrxOO.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-CTeU2vML.css">
+    <script type="module" crossorigin src="./assets/index-CRH7gtvw.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BqGwSZKw.css">
   </head>
   <body>
     <div class="page">
@@ -131,9 +131,48 @@
         <pre id="probe-output" class="output output-tall" hidden></pre>
       </section>
 
+      <section class="card" id="rec-card">
+        <div class="card-head">
+          <span class="step">6</span>
+          <h2>הקלט מה JConfig עושה</h2>
+        </div>
+        <p class="hint">
+          האתר <strong>רק צופה</strong> במה שהמערכת עושה כש־JConfig פועל (חלון צף, מסך מאחורי ההגה, פיצול מסך, מחוות, מצלמות).
+          הוא לא מעתיק קוד ולא משנה כלום ברכב. מה לעשות:
+        </p>
+        <ol class="hint">
+          <li>סגרו את Tango (או כל כלי ADB אחר), חברו את הרכב באתר («חיבור לרכב» למעלה) וודאו שהוא מחובר.</li>
+          <li>לחצו «התחל הקלטה» והמתינו עד שיופיע «מקליטים» (כחצי דקה, נאספת תמונת מצב).</li>
+          <li>עברו ל־JConfig ברכב, ובצעו <strong>פעולה אחת בכל פעם</strong>. מיד אחריה חזרו למחשב, כתבו מה עשיתם ולחצו «סמן פעולה».</li>
+          <li>בסיום לחצו «עצור והורד» ושלחו את הקובץ. ההקלטה נעצרת לבד אחרי 10 דקות.</li>
+        </ol>
+        <label class="muted"><input type="checkbox" id="rec-capture" checked /> צילום מסך ועץ מסך (UI) בכל סימון</label>
+        <div class="actions">
+          <button type="button" id="rec-start-btn" class="btn btn-primary" disabled>התחל הקלטה</button>
+          <button type="button" id="rec-stop-btn" class="btn btn-ghost" hidden>עצור והורד</button>
+        </div>
+        <div id="rec-live" hidden>
+          <p id="rec-stats" class="rec-stats"></p>
+          <div class="rec-chips" id="rec-chips">
+            <button type="button" class="chip" data-label="פתחתי חלון צף">חלון צף</button>
+            <button type="button" class="chip" data-label="העברתי אפליקציה למסך מאחורי ההגה">מסך מאחורי ההגה</button>
+            <button type="button" class="chip" data-label="פיצול מסך">פיצול מסך</button>
+            <button type="button" class="chip" data-label="מחווה">מחווה</button>
+            <button type="button" class="chip" data-label="מצלמות">מצלמות</button>
+          </div>
+          <input id="rec-mark-input" class="rec-input" type="text" maxlength="120" placeholder="מה עשיתם עכשיו? למשל: פתחתי חלון צף" />
+          <button type="button" id="rec-mark-btn" class="btn btn-primary rec-mark-btn">סמן פעולה</button>
+        </div>
+        <p id="rec-status" class="status" role="status"></p>
+        <div class="actions">
+          <button type="button" id="rec-zip-btn" class="btn btn-primary" hidden>הורדת ZIP (כולל צילומי מסך)</button>
+          <button type="button" id="rec-txt-btn" class="btn btn-ghost" hidden>הורדת טקסט בלבד (.txt)</button>
+        </div>
+      </section>
+
       <section class="card" id="dump-card">
         <div class="card-head">
-          <span class="step">5</span>
+          <span class="step">7</span>
           <h2>דאמפ מצלמות</h2>
         </div>
         <p class="hint">
@@ -164,7 +203,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v11 · JDrive 0.3.2 · הגדרה אוטומטית · בדיקת מצלמה</p>
+        <p>JDrive Installer · v12 · JDrive 0.3.2 · הקלטת JConfig · הגדרה אוטומטית · בדיקת מצלמה</p>
       </footer>
     </div>
   </body>

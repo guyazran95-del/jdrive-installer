@@ -305,3 +305,10 @@ h1 {
 .setup-summary-ok { background: rgba(74,222,128,0.15); border: 1px solid #4ade80; }
 .setup-summary-warn { background: rgba(251,191,36,0.15); border: 1px solid #fbbf24; }
 .setup-summary-fail { background: rgba(248,113,113,0.15); border: 1px solid #f87171; }
+
+.rec-stats { font-weight: 700; font-size: 18px; margin: 10px 0; direction: ltr; text-align: right; }
+.rec-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 8px 0; }
+.chip { padding: 8px 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,0.25); background: rgba(255,255,255,0.06); color: inherit; font: inherit; cursor: pointer; }
+.chip:hover { background: rgba(255,255,255,0.14); }
+.rec-input { width: 100%; box-sizing: border-box; padding: 14px; font: inherit; font-size: 17px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.25); color: inherit; margin: 8px 0; }
+.rec-mark-btn { width: 100%; font-size: 22px; padding: 18px; }

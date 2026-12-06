@@ -11,6 +11,7 @@ import {
   type ProbeControl,
   type SetupStep,
 } from "./adb-client";
+import { JConfigRecorder, type RecorderResult, type RecorderStats } from "./recorder";
 import { InstallerError, errorMessage } from "./errors";
 
 const connectBtn = document.querySelector("#connect-btn") as HTMLButtonElement;
@@ -45,6 +46,20 @@ const setupBtn = document.querySelector("#setup-btn") as HTMLButtonElement;
 const setupList = document.querySelector("#setup-list") as HTMLUListElement;
 const setupStatus = document.querySelector("#setup-status") as HTMLParagraphElement;
 let settingUp = false;
+let recording = false;
+let recorder: JConfigRecorder | undefined;
+let recResult: RecorderResult | undefined;
+const recStartBtn = document.querySelector("#rec-start-btn") as HTMLButtonElement;
+const recStopBtn = document.querySelector("#rec-stop-btn") as HTMLButtonElement;
+const recLive = document.querySelector("#rec-live") as HTMLDivElement;
+const recStats = document.querySelector("#rec-stats") as HTMLParagraphElement;
+const recChips = document.querySelector("#rec-chips") as HTMLDivElement;
+const recInput = document.querySelector("#rec-mark-input") as HTMLInputElement;
+const recMarkBtn = document.querySelector("#rec-mark-btn") as HTMLButtonElement;
+const recStatus = document.querySelector("#rec-status") as HTMLParagraphElement;
+const recCapture = document.querySelector("#rec-capture") as HTMLInputElement;
+const recZipBtn = document.querySelector("#rec-zip-btn") as HTMLButtonElement;
+const recTxtBtn = document.querySelector("#rec-txt-btn") as HTMLButtonElement;
 let probeControl: ProbeControl | undefined;
 
 let session: CarSession | undefined;
@@ -112,7 +127,7 @@ function showOutput(text: string | undefined) {
 }
 
 function setInstallEnabled() {
-  const busy = installing || connecting || dumping || probing || settingUp;
+  const busy = installing || connecting || dumping || probing || settingUp || recording;
   const apk = selectedFile || bundledFile;
   const ready = Boolean(session) && Boolean(apk) && !busy;
   installBtn.disabled = !ready;
@@ -121,6 +136,7 @@ function setInstallEnabled() {
   dumpBtn.disabled = !session || busy;
   probeBtn.disabled = !session || busy;
   setupBtn.disabled = !session || busy;
+  recStartBtn.disabled = !session || busy;
   jconfigRestoreBtn.disabled = !session || busy;
 }
 
@@ -608,6 +624,106 @@ async function doSetup(): Promise<void> {
 }
 
 setupBtn.addEventListener("click", () => void doSetup());
+
+// ---- behaviour recorder (observation only) ----
+function fmtTime(s: number) {
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+
+function onRecStats(s: RecorderStats) {
+  recStats.textContent = `${fmtTime(s.elapsedS)} · ${s.logLines.toLocaleString("en-US")} שורות · ${(s.bytes / 1048576).toFixed(1)}MB · ${s.marks} סימונים · ${s.shots} צילומים`;
+  if (s.note) setStatus(recStatus, s.note, s.state === "done" ? "ok" : "warn");
+}
+
+function downloadBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function recStamp() {
+  return new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+}
+
+async function stopRecording() {
+  if (!recorder || recStopBtn.disabled) return;
+  recStopBtn.disabled = true;
+  recMarkBtn.disabled = true;
+  setStatus(recStatus, "עוצרים ואוספים תמונת מצב סופית (עד כחצי דקה)…", "warn");
+  try {
+    recResult = await recorder.stop();
+    recZipBtn.hidden = false;
+    recTxtBtn.hidden = false;
+    setStatus(recStatus, `ההקלטה מוכנה: ${recResult.summary}. אם ההורדה לא התחילה, לחצו על «הורדת ZIP».`, "ok");
+    downloadBlob(recResult.zip, `jconfig-recording-${recStamp()}.zip`);
+  } catch (error) {
+    setStatus(recStatus, `שגיאה בעצירה: ${errorMessage(error)}`, "err");
+  } finally {
+    recording = false;
+    recStopBtn.hidden = true;
+    recLive.hidden = true;
+    connectBtn.disabled = false;
+    disconnectBtn.disabled = false;
+    setInstallEnabled();
+  }
+}
+
+recStartBtn.addEventListener("click", () => {
+  void (async () => {
+    if (!session || recording) return;
+    recording = true;
+    recResult = undefined;
+    recZipBtn.hidden = true;
+    recTxtBtn.hidden = true;
+    recStopBtn.hidden = false;
+    recStopBtn.disabled = false;
+    recLive.hidden = false;
+    recMarkBtn.disabled = true;
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = true;
+    setInstallEnabled();
+    recorder = new JConfigRecorder(session, (s) => {
+      onRecStats(s);
+      if (s.state === "recording") recMarkBtn.disabled = false;
+    }, recCapture.checked, () => void stopRecording());
+    setStatus(recStatus, "מתחילים: תמונת מצב התחלתית…", "warn");
+    try {
+      await recorder.start();
+    } catch (error) {
+      const { text } = friendlyError(error);
+      setStatus(recStatus, `ההקלטה לא התחילה: ${text}`, "err");
+      await recorder.abort();
+      recording = false;
+      recStopBtn.hidden = true;
+      recLive.hidden = true;
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = false;
+      setInstallEnabled();
+    }
+  })();
+});
+
+recMarkBtn.addEventListener("click", () => {
+  if (!recorder || recorder.state !== "recording") return;
+  const label = recInput.value.trim() || "סימון";
+  recInput.value = "";
+  void recorder.mark(label);
+  recInput.focus();
+});
+recInput.addEventListener("keydown", (e) => { if (e.key === "Enter") recMarkBtn.click(); });
+recChips.addEventListener("click", (e) => {
+  const label = (e.target as HTMLElement).dataset?.label;
+  if (label) { recInput.value = label; recInput.focus(); }
+});
+recStopBtn.addEventListener("click", () => void stopRecording());
+recZipBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.zip, `jconfig-recording-${recStamp()}.zip`); });
+recTxtBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.text, `jconfig-recording-${recStamp()}.txt`); });
+window.addEventListener("beforeunload", (e) => { if (recording) { e.preventDefault(); e.returnValue = ""; } });
 
 probeDownloadBtn.addEventListener("click", () => {
   if (lastProbeText) downloadText(lastProbeText, "jdrive-hab-probe");
