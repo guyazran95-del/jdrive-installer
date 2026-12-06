@@ -11,7 +11,7 @@ import {
   type ProbeControl,
   type SetupStep,
 } from "./adb-client";
-import { JConfigRecorder, type RecorderResult, type RecorderStats } from "./recorder";
+import { JConfigRecorder, listApps, type AppEntry, type RecorderResult, type RecorderStats } from "./recorder";
 import { InstallerError, errorMessage } from "./errors";
 
 const connectBtn = document.querySelector("#connect-btn") as HTMLButtonElement;
@@ -49,6 +49,13 @@ let settingUp = false;
 let recording = false;
 let recorder: JConfigRecorder | undefined;
 let recResult: RecorderResult | undefined;
+const recApp = document.querySelector("#rec-app") as HTMLSelectElement;
+const recPkgManual = document.querySelector("#rec-pkg-manual") as HTMLInputElement;
+const recRefreshBtn = document.querySelector("#rec-refresh-btn") as HTMLButtonElement;
+const recAppHint = document.querySelector("#rec-app-hint") as HTMLParagraphElement;
+let appsLoading = false;
+let appsLoadedFor: CarSession | undefined;
+let appList: AppEntry[] = [];
 const recStartBtn = document.querySelector("#rec-start-btn") as HTMLButtonElement;
 const recStopBtn = document.querySelector("#rec-stop-btn") as HTMLButtonElement;
 const recLive = document.querySelector("#rec-live") as HTMLDivElement;
@@ -137,6 +144,10 @@ function setInstallEnabled() {
   probeBtn.disabled = !session || busy;
   setupBtn.disabled = !session || busy;
   recStartBtn.disabled = !session || busy;
+  recRefreshBtn.disabled = !session || busy;
+  recApp.disabled = !session || busy || appList.length === 0;
+  if (session && !busy && !appsLoading && appsLoadedFor !== session) void loadApps();
+  if (!session) { appsLoadedFor = undefined; }
   jconfigRestoreBtn.disabled = !session || busy;
 }
 
@@ -660,7 +671,7 @@ async function stopRecording() {
     recZipBtn.hidden = false;
     recTxtBtn.hidden = false;
     setStatus(recStatus, `ההקלטה מוכנה: ${recResult.summary}. אם ההורדה לא התחילה, לחצו על «הורדת ZIP».`, "ok");
-    downloadBlob(recResult.zip, `jconfig-recording-${recStamp()}.zip`);
+    downloadBlob(recResult.zip, `app-recording-${recStamp()}.zip`);
   } catch (error) {
     setStatus(recStatus, `שגיאה בעצירה: ${errorMessage(error)}`, "err");
   } finally {
@@ -673,9 +684,51 @@ async function stopRecording() {
   }
 }
 
+async function loadApps(): Promise<void> {
+  if (!session || appsLoading) return;
+  const current = session;
+  appsLoading = true;
+  recApp.disabled = true;
+  recAppHint.textContent = "טוענים רשימת אפליקציות מהרכב…";
+  try {
+    appList = await listApps(current);
+    appsLoadedFor = current;
+    recApp.innerHTML = "";
+    for (const a of appList) {
+      const o = document.createElement("option");
+      o.value = a.pkg;
+      o.textContent = `${a.label} — ${a.pkg}${a.tags.length ? `  [${a.tags.join(", ")}]` : ""}${a.score >= 60 ? " ★" : ""}`;
+      recApp.append(o);
+    }
+    const pick = appList.find((a) => a.pkg === "com.frodrigues.jconfig") ?? appList.find((a) => a.label === "כנראה של ודים") ?? appList[0];
+    if (pick) recApp.value = pick.pkg;
+    const guess = appList.filter((a) => a.label === "כנראה של ודים").length;
+    recAppHint.textContent = appList.length === 0
+      ? "לא נמצאו אפליקציות צד שלישי. הקלידו שם חבילה ידנית."
+      : `נמצאו ${appList.length} אפליקציות${guess ? `, ${guess} מסומנות «כנראה של ודים»` : ""}. הנבחרת: ${pick?.label ?? ""}.`;
+  } catch (error) {
+    recAppHint.textContent = `לא הצלחנו לטעון את הרשימה (${errorMessage(error)}). הקלידו שם חבילה ידנית.`;
+    appsLoadedFor = current;
+  } finally {
+    appsLoading = false;
+    setInstallEnabled();
+  }
+}
+recRefreshBtn.addEventListener("click", () => { appsLoadedFor = undefined; void loadApps(); });
+
+function selectedApp(): { pkg: string; label: string } | undefined {
+  const manual = recPkgManual.value.trim();
+  if (manual) return /^[A-Za-z][\w]*(\.[\w]+)+$/.test(manual) ? { pkg: manual, label: manual } : undefined;
+  const pkg = recApp.value;
+  if (!pkg) return undefined;
+  return { pkg, label: appList.find((a) => a.pkg === pkg)?.label ?? pkg };
+}
+
 recStartBtn.addEventListener("click", () => {
   void (async () => {
     if (!session || recording) return;
+    const app = selectedApp();
+    if (!app) { setStatus(recStatus, "בחרו אפליקציה ברשימה או הקלידו שם חבילה תקין.", "err"); return; }
     recording = true;
     recResult = undefined;
     recZipBtn.hidden = true;
@@ -687,7 +740,7 @@ recStartBtn.addEventListener("click", () => {
     connectBtn.disabled = true;
     disconnectBtn.disabled = true;
     setInstallEnabled();
-    recorder = new JConfigRecorder(session, (s) => {
+    recorder = new JConfigRecorder(session, app.pkg, app.label, (s) => {
       onRecStats(s);
       if (s.state === "recording") recMarkBtn.disabled = false;
     }, recCapture.checked, () => void stopRecording());
@@ -721,8 +774,8 @@ recChips.addEventListener("click", (e) => {
   if (label) { recInput.value = label; recInput.focus(); }
 });
 recStopBtn.addEventListener("click", () => void stopRecording());
-recZipBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.zip, `jconfig-recording-${recStamp()}.zip`); });
-recTxtBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.text, `jconfig-recording-${recStamp()}.txt`); });
+recZipBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.zip, `app-recording-${recStamp()}.zip`); });
+recTxtBtn.addEventListener("click", () => { if (recResult) downloadBlob(recResult.text, `app-recording-${recStamp()}.txt`); });
 window.addEventListener("beforeunload", (e) => { if (recording) { e.preventDefault(); e.returnValue = ""; } });
 
 probeDownloadBtn.addEventListener("click", () => {

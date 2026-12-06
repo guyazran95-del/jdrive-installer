@@ -312,3 +312,6 @@ h1 {
 .chip:hover { background: rgba(255,255,255,0.14); }
 .rec-input { width: 100%; box-sizing: border-box; padding: 14px; font: inherit; font-size: 17px; border-radius: 10px; border: 1px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.25); color: inherit; margin: 8px 0; }
 .rec-mark-btn { width: 100%; font-size: 22px; padding: 18px; }
+
+.rec-picker { margin: 10px 0; }
+select.rec-input { appearance: auto; }

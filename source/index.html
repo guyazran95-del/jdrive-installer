@@ -133,18 +133,26 @@
       <section class="card" id="rec-card">
         <div class="card-head">
           <span class="step">6</span>
-          <h2>הקלט מה JConfig עושה</h2>
+          <h2>הקלט אפליקציה</h2>
         </div>
         <p class="hint">
-          האתר <strong>רק צופה</strong> במה שהמערכת עושה כש־JConfig פועל (חלון צף, מסך מאחורי ההגה, פיצול מסך, מחוות, מצלמות).
+          האתר <strong>רק צופה</strong> במה שהמערכת עושה כשאפליקציה אחרת פועלת (חלון צף, מסך מאחורי ההגה, פיצול מסך, מחוות, מצלמות).
+          בוחרים את האפליקציה ברשימה: הברזילאי (JConfig) מסומן אוטומטית, ואפליקציה שנראית כשל ודים (הרשאת WRITE_SECURE_SETTINGS, שירות נגישות או Device owner) מוצגת ראשונה.
           הוא לא מעתיק קוד ולא משנה כלום ברכב. מה לעשות:
         </p>
         <ol class="hint">
           <li>סגרו את Tango (או כל כלי ADB אחר), חברו את הרכב באתר («חיבור לרכב» למעלה) וודאו שהוא מחובר.</li>
-          <li>לחצו «התחל הקלטה» והמתינו עד שיופיע «מקליטים» (כחצי דקה, נאספת תמונת מצב).</li>
-          <li>עברו ל־JConfig ברכב, ובצעו <strong>פעולה אחת בכל פעם</strong>. מיד אחריה חזרו למחשב, כתבו מה עשיתם ולחצו «סמן פעולה».</li>
+          <li>בחרו אפליקציה ברשימה, לחצו «התחל הקלטה» והמתינו עד שיופיע «מקליטים» (כחצי דקה, נאספת תמונת מצב).</li>
+          <li>עברו לאפליקציה שנבחרה ברכב, ובצעו <strong>פעולה אחת בכל פעם</strong>. מיד אחריה חזרו למחשב, כתבו מה עשיתם ולחצו «סמן פעולה».</li>
           <li>בסיום לחצו «עצור והורד» ושלחו את הקובץ. ההקלטה נעצרת לבד אחרי 10 דקות.</li>
         </ol>
+        <div class="rec-picker">
+          <label for="rec-app" class="muted">אפליקציה להקלטה</label>
+          <select id="rec-app" class="rec-input" disabled><option value="">מתחברים… הרשימה תיטען אחרי החיבור לרכב</option></select>
+          <input id="rec-pkg-manual" class="rec-input" type="text" dir="ltr" placeholder="או הקלידו שם חבילה ידנית, למשל com.example.app" />
+          <button type="button" id="rec-refresh-btn" class="btn btn-ghost" disabled>רענן רשימת אפליקציות</button>
+          <p id="rec-app-hint" class="muted"></p>
+        </div>
         <label class="muted"><input type="checkbox" id="rec-capture" checked /> צילום מסך ועץ מסך (UI) בכל סימון</label>
         <div class="actions">
           <button type="button" id="rec-start-btn" class="btn btn-primary" disabled>התחל הקלטה</button>
@@ -202,7 +210,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v12 · JDrive 0.3.2 · הקלטת JConfig · הגדרה אוטומטית · בדיקת מצלמה</p>
+        <p>JDrive Installer · v12 · JDrive 0.3.2 · הקלטת אפליקציה · הגדרה אוטומטית · בדיקת מצלמה</p>
       </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>
