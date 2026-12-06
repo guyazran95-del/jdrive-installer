@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="he" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>JDrive Installer</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header class="hero">
+        <p class="eyebrow">JDrive</p>
+        <h1>מתקין אפליקציות לרכב</h1>
+        <p class="lede">
+          חיבור ב־USB ליחידת המולטימדיה והתקנת קובץ APK מקומי דרך ADB.
+          בלי נעילת זמן ובלי מערכת רישוי.
+        </p>
+      </header>
+
+      <div id="browser-banner" class="banner banner-warn" hidden></div>
+
+      <section class="card" id="connect-card">
+        <div class="card-head">
+          <span class="step">1</span>
+          <h2>חיבור לרכב</h2>
+        </div>
+        <p class="hint">
+          ודאו ש־ADB כבר פתוח ברכב, שהרכב חונה, ושהכבל A-to-A מחובר בין המחשב ליציאת ה־USB של המולטימדיה.
+          יש לפתוח את האתר ב־Chrome או Edge.
+        </p>
+        <div class="actions">
+          <button type="button" id="connect-btn" class="btn btn-primary">
+            חיבור לרכב
+          </button>
+          <button type="button" id="disconnect-btn" class="btn btn-ghost" hidden>
+            ניתוק
+          </button>
+        </div>
+        <p id="connect-status" class="status" role="status"></p>
+        <div id="device-info" class="device" hidden>
+          <h3>מכשיר מחובר</h3>
+          <dl id="device-fields"></dl>
+        </div>
+      </section>
+
+      <section class="card" id="install-card">
+        <div class="card-head">
+          <span class="step">2</span>
+          <h2>התקנת JDrive</h2>
+        </div>
+        <p class="hint">
+          האתר כולל את JDrive <strong>0.3.1</strong>. לחצו על «התקנת JDrive» — אין צורך לבחור קובץ.
+          מיד אחרי ההתקנה האתר מגדיר הכול אוטומטית: הרשאות, שירות נגישות, פטור מחיסכון בסוללה והפעלה.
+          אפשר גם לבחור APK אחר מהמחשב אם תרצו.
+        </p>
+        <label class="file-pick">
+          <input id="apk-input" type="file" accept=".apk,application/vnd.android.package-archive" />
+          <span id="file-label" class="file-label">טוענים את JDrive הכלול באתר…</span>
+        </label>
+        <p id="file-meta" class="muted"></p>
+        <div class="actions">
+          <button type="button" id="install-btn" class="btn btn-primary" disabled>
+            התקנת JDrive
+          </button>
+        </div>
+        <div id="progress-wrap" class="progress-wrap" hidden>
+          <div class="progress-bar" aria-hidden="true">
+            <div id="progress-fill" class="progress-fill"></div>
+          </div>
+          <p id="progress-text" class="muted"></p>
+        </div>
+        <p id="install-status" class="status" role="status"></p>
+        <pre id="install-output" class="output" hidden></pre>
+      </section>
+
+
+      <section class="card" id="setup-card">
+        <div class="card-head">
+          <span class="step">3</span>
+          <h2>הגדרה אוטומטית ברכב</h2>
+        </div>
+        <p class="hint">
+          רצה לבד אחרי ההתקנה. אפשר להריץ שוב בכל רגע, בלי להתקין מחדש:
+          מעניקה הרשאות (כולל <code>WRITE_SECURE_SETTINGS</code>), מפעילה את שירות הנגישות של JDrive
+          <strong>בלי לדרוס</strong> שירותים קיימים, פוטרת מחיסכון בסוללה ומפעילה את האפליקציה.
+        </p>
+        <div class="actions">
+          <button type="button" id="setup-btn" class="btn btn-primary" disabled>
+            הגדרה אוטומטית
+          </button>
+        </div>
+        <ul id="setup-list" class="setup-list" hidden></ul>
+        <p id="setup-status" class="status" role="status"></p>
+      </section>
+
+      <section class="card" id="probe-card">
+        <div class="card-head">
+          <span class="step">4</span>
+          <h2>בדיקת מצלמה (Probe)</h2>
+        </div>
+        <p class="hint">
+          הבדיקה עוצרת את ההקלטה של JConfig (אם הוא חוזר מיד, מנוטרל זמנית ומשוחזר אוטומטית),
+          ואז מריצה את בדיקת פרוטוקול ה־HAB על <code>/dev/hab</code> (ערוצים 201–204).
+          כל ערוץ מוגבל בזמן, כך שהבדיקה לא נתקעת, והפלט מוצג חי.
+          כפתור ההורדה זמין כל הזמן ומכיל את מה שנאסף עד כה. «עצור והורד» מסיים מיד ומשחזר את JConfig.
+        </p>
+        <div class="actions">
+          <button type="button" id="probe-btn" class="btn btn-primary" disabled>
+            בדיקת מצלמה (Probe)
+          </button>
+          <button type="button" id="probe-stop-btn" class="btn btn-ghost" hidden>
+            עצור והורד
+          </button>
+          <button type="button" id="probe-download-btn" class="btn btn-ghost" hidden>
+            הורדת תוצאת הבדיקה (.txt)
+          </button>
+          <button type="button" id="jconfig-restore-btn" class="btn btn-ghost" disabled>
+            שחזר JConfig
+          </button>
+        </div>
+        <p id="probe-status" class="status" role="status"></p>
+        <pre id="probe-output" class="output output-tall" hidden></pre>
+      </section>
+
+      <section class="card" id="dump-card">
+        <div class="card-head">
+          <span class="step">5</span>
+          <h2>דאמפ מצלמות</h2>
+        </div>
+        <p class="hint">
+          דאמפ סביבה כללי (תהליכים, /dev/hab, הרשאות, logcat). אופציונלי, לא מחליף את בדיקת ה־Probe למעלה.
+          הפעולה רק קוראת מידע — בלי להתקין ובלי למחוק כלום.
+        </p>
+        <div class="actions">
+          <button type="button" id="dump-btn" class="btn btn-primary" disabled>
+            דאמפ מצלמות
+          </button>
+          <button type="button" id="dump-download-btn" class="btn btn-ghost" hidden>
+            הורדת הדאמפ (.txt)
+          </button>
+        </div>
+        <p id="dump-status" class="status" role="status"></p>
+        <pre id="dump-output" class="output output-tall" hidden></pre>
+      </section>
+
+      <section class="card steps-card">
+        <h2>לפני החיבור</h2>
+        <ol>
+          <li>הרכב חונה, המנוע או ההצתה במצב שמאפשר למולטימדיה לעבוד. לא מתקינים בזמן נסיעה.</li>
+          <li>ADB כבר מופעל ביחידת הראש (המתקין הזה לא פותח ADB בעצמו).</li>
+          <li>חברו כבל USB A-to-A בין המחשב ליציאת ה־USB של המולטימדיה.</li>
+          <li>סגרו תוכניות שתופסות את ה־ADB במחשב, כולל Android Studio, וכך גם <code>adb kill-server</code> אם רץ שרת ADB מקומי.</li>
+          <li>לחצו «חיבור לרכב», בחרו את המכשיר בחלון של הדפדפן, ואשרו במסך הרכב את דיאלוג ההרשאה של ADB (מומלץ לסמן Always allow).</li>
+        </ol>
+      </section>
+
+      <footer class="foot">
+        <p>JDrive Installer · v10 · JDrive 0.3.1 · הגדרה אוטומטית · בדיקת מצלמה</p>
+      </footer>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

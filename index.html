@@ -11,8 +11,8 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-3zmvBoON.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-ZHWJS6eA.css">
+    <script type="module" crossorigin src="./assets/index-BmND7c3A.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-DuQBWZpc.css">
   </head>
   <body>
     <div class="page">
@@ -54,11 +54,11 @@
       <section class="card" id="install-card">
         <div class="card-head">
           <span class="step">2</span>
-          <h2>התקנת APK</h2>
+          <h2>התקנת JDrive</h2>
         </div>
         <p class="hint">
-          האתר כולל את JDrive <strong>0.1.1-debug</strong> עם תמיכה במצלמות (<code>/dev/hab</code>).
-          לחצו על «התקנת JDrive (מצלמות)» — אין צורך לבחור קובץ.
+          האתר כולל את JDrive <strong>0.3.1</strong>. לחצו על «התקנת JDrive» — אין צורך לבחור קובץ.
+          מיד אחרי ההתקנה האתר מגדיר הכול אוטומטית: הרשאות, שירות נגישות, פטור מחיסכון בסוללה והפעלה.
           אפשר גם לבחור APK אחר מהמחשב אם תרצו.
         </p>
         <label class="file-pick">
@@ -68,7 +68,7 @@
         <p id="file-meta" class="muted"></p>
         <div class="actions">
           <button type="button" id="install-btn" class="btn btn-primary" disabled>
-            התקנת JDrive (מצלמות)
+            התקנת JDrive
           </button>
         </div>
         <div id="progress-wrap" class="progress-wrap" hidden>
@@ -82,24 +82,48 @@
       </section>
 
 
-      <section class="card" id="probe-card">
+      <section class="card" id="setup-card">
         <div class="card-head">
           <span class="step">3</span>
+          <h2>הגדרה אוטומטית ברכב</h2>
+        </div>
+        <p class="hint">
+          רצה לבד אחרי ההתקנה. אפשר להריץ שוב בכל רגע, בלי להתקין מחדש:
+          מעניקה הרשאות (כולל <code>WRITE_SECURE_SETTINGS</code>), מפעילה את שירות הנגישות של JDrive
+          <strong>בלי לדרוס</strong> שירותים קיימים, פוטרת מחיסכון בסוללה ומפעילה את האפליקציה.
+        </p>
+        <div class="actions">
+          <button type="button" id="setup-btn" class="btn btn-primary" disabled>
+            הגדרה אוטומטית
+          </button>
+        </div>
+        <ul id="setup-list" class="setup-list" hidden></ul>
+        <p id="setup-status" class="status" role="status"></p>
+      </section>
+
+      <section class="card" id="probe-card">
+        <div class="card-head">
+          <span class="step">4</span>
           <h2>בדיקת מצלמה (Probe)</h2>
         </div>
         <p class="hint">
-          אחרי ההתקנה, לחצו כאן. הבדיקה קודם עוצרת את ההקלטה של JConfig
-          (<code>am force-stop</code> בלבד — בלי להסיר שום אפליקציה),
-          ואז מריצה את בדיקת פרוטוקול ה־HAB על <code>/dev/hab</code>
-          (פתיחת הערוצים 201–204 וקריאת כותרת הפריים).
-          בסיום אפשר להוריד קובץ ‎.txt ולשלוח אותו.
+          הבדיקה עוצרת את ההקלטה של JConfig (אם הוא חוזר מיד, מנוטרל זמנית ומשוחזר אוטומטית),
+          ואז מריצה את בדיקת פרוטוקול ה־HAB על <code>/dev/hab</code> (ערוצים 201–204).
+          כל ערוץ מוגבל בזמן, כך שהבדיקה לא נתקעת, והפלט מוצג חי.
+          כפתור ההורדה זמין כל הזמן ומכיל את מה שנאסף עד כה. «עצור והורד» מסיים מיד ומשחזר את JConfig.
         </p>
         <div class="actions">
           <button type="button" id="probe-btn" class="btn btn-primary" disabled>
             בדיקת מצלמה (Probe)
           </button>
+          <button type="button" id="probe-stop-btn" class="btn btn-ghost" hidden>
+            עצור והורד
+          </button>
           <button type="button" id="probe-download-btn" class="btn btn-ghost" hidden>
             הורדת תוצאת הבדיקה (.txt)
+          </button>
+          <button type="button" id="jconfig-restore-btn" class="btn btn-ghost" disabled>
+            שחזר JConfig
           </button>
         </div>
         <p id="probe-status" class="status" role="status"></p>
@@ -108,7 +132,7 @@
 
       <section class="card" id="dump-card">
         <div class="card-head">
-          <span class="step">4</span>
+          <span class="step">5</span>
           <h2>דאמפ מצלמות</h2>
         </div>
         <p class="hint">
@@ -139,7 +163,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v9 · JDrive 0.1.1-debug · בדיקת מצלמה</p>
+        <p>JDrive Installer · v10 · JDrive 0.3.1 · הגדרה אוטומטית · בדיקת מצלמה</p>
       </footer>
     </div>
   </body>

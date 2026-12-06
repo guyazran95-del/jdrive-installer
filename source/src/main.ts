@@ -4,7 +4,12 @@ import {
   getWebUsbSupport,
   installApk,
   runHabProtocolProbe,
+  runPostInstall,
+  restoreJConfig,
+  freshSetupSteps,
   type CarSession,
+  type ProbeControl,
+  type SetupStep,
 } from "./adb-client";
 import { InstallerError, errorMessage } from "./errors";
 
@@ -32,6 +37,13 @@ const probeBtn = document.querySelector("#probe-btn") as HTMLButtonElement;
 const probeDownloadBtn = document.querySelector("#probe-download-btn") as HTMLButtonElement;
 const probeStatus = document.querySelector("#probe-status") as HTMLParagraphElement;
 const probeOutput = document.querySelector("#probe-output") as HTMLPreElement;
+const probeStopBtn = document.querySelector("#probe-stop-btn") as HTMLButtonElement;
+const jconfigRestoreBtn = document.querySelector("#jconfig-restore-btn") as HTMLButtonElement;
+const setupBtn = document.querySelector("#setup-btn") as HTMLButtonElement;
+const setupList = document.querySelector("#setup-list") as HTMLUListElement;
+const setupStatus = document.querySelector("#setup-status") as HTMLParagraphElement;
+let settingUp = false;
+let probeControl: ProbeControl | undefined;
 
 let session: CarSession | undefined;
 let selectedFile: File | undefined;
@@ -41,9 +53,9 @@ let dumping = false;
 let lastDumpText = "";
 let lastProbeText = "";
 let probing = false;
-const BUNDLED_APK_URL = "JDrive-debug.apk?v=9";
-const BUNDLED_APK_NAME = "JDrive-debug.apk";
-const BUNDLED_APK_LABEL = "JDrive 0.1.1-debug (מצלמות HAB)";
+const BUNDLED_APK_URL = "JDrive-0.3.1.apk?v=10";
+const BUNDLED_APK_NAME = "JDrive-0.3.1.apk";
+const BUNDLED_APK_LABEL = "JDrive 0.3.1";
 let bundledFile: File | undefined;
 
 const hebrew: Record<string, string> = {
@@ -98,7 +110,7 @@ function showOutput(text: string | undefined) {
 }
 
 function setInstallEnabled() {
-  const busy = installing || connecting || dumping || probing;
+  const busy = installing || connecting || dumping || probing || settingUp;
   const apk = selectedFile || bundledFile;
   const ready = Boolean(session) && Boolean(apk) && !busy;
   installBtn.disabled = !ready;
@@ -106,6 +118,8 @@ function setInstallEnabled() {
   apkInput.disabled = !session || busy;
   dumpBtn.disabled = !session || busy;
   probeBtn.disabled = !session || busy;
+  setupBtn.disabled = !session || busy;
+  jconfigRestoreBtn.disabled = !session || busy;
 }
 
 function showDumpOutput(text: string | undefined) {
@@ -157,7 +171,7 @@ async function loadBundledApk(): Promise<void> {
   });
   if (!selectedFile) {
     fileLabel.textContent = BUNDLED_APK_LABEL;
-    fileMeta.textContent = `${formatBytes(bundledFile.size)} · הכלול באתר (v9)`;
+    fileMeta.textContent = `${formatBytes(bundledFile.size)} · הכלול באתר (v10)`;
   }
   setInstallEnabled();
 }
@@ -382,8 +396,13 @@ installBtn.addEventListener("click", () => {
           progressText.textContent = `הועלו ${formatBytes(sent)} מתוך ${formatBytes(total)} (${pct}%)`;
         },
       });
-      setStatus(installStatus, "ההתקנה הצליחה.", "ok");
+      setStatus(installStatus, "ההתקנה הצליחה. ממשיכים להגדרה אוטומטית…", "ok");
       showOutput(result.output);
+      if (apkFile === bundledFile || /jdrive/i.test(apkFile.name)) {
+        installing = false;
+        await doSetup();
+        setStatus(installStatus, "ההתקנה הסתיימה. ראו את תוצאות ההגדרה האוטומטית למטה.", "ok");
+      }
     } catch (error) {
       const { text, detail } = friendlyError(error);
       setStatus(installStatus, text, "err");
@@ -443,48 +462,132 @@ dumpDownloadBtn.addEventListener("click", () => {
 
 probeBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || dumping || installing || connecting || probing) return;
+    if (!session || dumping || installing || connecting || probing || settingUp) return;
     probing = true;
+    probeControl = { stopRequested: false };
     lastProbeText = "";
-    probeDownloadBtn.hidden = true;
+    probeDownloadBtn.hidden = false;
+    probeDownloadBtn.disabled = false;
+    probeStopBtn.hidden = false;
+    probeStopBtn.disabled = false;
     setInstallEnabled();
     connectBtn.disabled = true;
     disconnectBtn.disabled = true;
     showProbeOutput(undefined);
-    setStatus(probeStatus, "מתחילים בדיקת HAB… עוצרים את JConfig ואז מריצים את ה־Probe.", "warn");
+    setStatus(probeStatus, "מתחילים בדיקת HAB… עוצרים את JConfig ואז מריצים את ה־Probe. אפשר להוריד את מה שנאסף בכל רגע.", "warn");
     try {
-      const text = await runHabProtocolProbe(session, (message) => {
-        setStatus(probeStatus, message, "warn");
+      const text = await runHabProtocolProbe(session, {
+        onStatus: (message) => setStatus(probeStatus, message, "warn"),
+        onLog: (full) => {
+          lastProbeText = full;
+          probeOutput.hidden = false;
+          probeOutput.textContent = full;
+          probeOutput.scrollTop = probeOutput.scrollHeight;
+        },
+        control: probeControl,
       });
       lastProbeText = text;
       showProbeOutput(text);
-      probeDownloadBtn.hidden = false;
+      probeOutput.scrollTop = probeOutput.scrollHeight;
       const opened = /open: ok/i.test(text);
       const gotRecv = /RECV ok sizebytes=/i.test(text);
-      const openFail = /open FAILED/i.test(text);
+      const timeouts = (text.match(/TIMEOUT after/g) || []).length;
       setStatus(
         probeStatus,
         gotRecv
-          ? "הבדיקה הצליחה וחזרה נתונים מהרכב. הורידו את הקובץ ושלחו אותו."
-          : opened
-            ? "נפתח /dev/hab, אבל לא התקבלה כותרת פריים (RECV). הורידו את הקובץ ושלחו אותו — זה עדיין שימושי."
-            : openFail
-              ? "לא ניתן לפתוח את /dev/hab. הורידו את הקובץ ושלחו אותו."
+          ? "הבדיקה הצליחה וחזרה כותרת פריים מהרכב. הורידו את הקובץ ושלחו אותו."
+          : timeouts > 0
+            ? `הבדיקה הסתיימה (${timeouts} ערוצים נתקעו וסומנו TIMEOUT, זה מידע שימושי). הורידו את הקובץ ושלחו אותו.`
+            : opened
+              ? "נפתח /dev/hab, אבל לא התקבלה כותרת פריים (RECV). הורידו את הקובץ ושלחו אותו."
               : "הבדיקה הסתיימה. הורידו את הקובץ ושלחו אותו.",
         gotRecv || opened ? "ok" : "warn",
       );
     } catch (error) {
       const { text, detail } = friendlyError(error);
-      setStatus(probeStatus, text, "err");
-      showProbeOutput(detail ?? (error instanceof InstallerError ? error.message : errorMessage(error)));
+      setStatus(probeStatus, text + " — אפשר עדיין להוריד את מה שנאסף.", "err");
+      lastProbeText += "\n\nERROR: " + (detail ?? (error instanceof InstallerError ? error.message : errorMessage(error))) + "\n";
+      showProbeOutput(lastProbeText);
     } finally {
       probing = false;
+      probeStopBtn.hidden = true;
+      probeDownloadBtn.hidden = false;
       connectBtn.disabled = false;
       disconnectBtn.disabled = false;
       setInstallEnabled();
     }
   })();
 });
+
+probeStopBtn.addEventListener("click", () => {
+  if (probeControl) probeControl.stopRequested = true;
+  probeStopBtn.disabled = true;
+  setStatus(probeStatus, "עוצרים, משחזרים את JConfig ומכינים את הקובץ להורדה…", "warn");
+});
+
+jconfigRestoreBtn.addEventListener("click", () => {
+  void (async () => {
+    if (!session || probing) return;
+    const out = await restoreJConfig(session);
+    setStatus(probeStatus, `JConfig: ${out.trim().replace(/\n/g, " · ")}`, "ok");
+  })();
+});
+
+function renderSetup(steps: SetupStep[]) {
+  setupList.hidden = false;
+  setupList.innerHTML = "";
+  const icon: Record<string, string> = { pending: "○", run: "…", ok: "✓", warn: "!", fail: "✗" };
+  for (const s of steps) {
+    const li = document.createElement("li");
+    li.className = `setup-item setup-${s.state}`;
+    const i = document.createElement("span");
+    i.className = "setup-icon";
+    i.textContent = icon[s.state] ?? "○";
+    const t = document.createElement("span");
+    t.className = "setup-title";
+    t.textContent = s.title;
+    const d = document.createElement("span");
+    d.className = "setup-detail";
+    d.textContent = s.detail;
+    li.append(i, t, d);
+    setupList.append(li);
+  }
+}
+renderSetup(freshSetupSteps());
+setupList.hidden = true;
+
+async function doSetup(): Promise<void> {
+  if (!session || settingUp) return;
+  settingUp = true;
+  setInstallEnabled();
+  connectBtn.disabled = true;
+  disconnectBtn.disabled = true;
+  setStatus(setupStatus, "מגדירים הרשאות ונגישות ברכב…", "warn");
+  try {
+    const steps = await runPostInstall(session, renderSetup);
+    const failed = steps.filter((s) => s.state === "fail").length;
+    const warned = steps.filter((s) => s.state === "warn").length;
+    if (failed === 0) {
+      setStatus(
+        setupStatus,
+        warned ? "ההגדרה הושלמה עם הערות (ראו !)." : "הכול הוגדר ואומת. JDrive פועל ברכב.",
+        warned ? "warn" : "ok",
+      );
+    } else {
+      setStatus(setupStatus, `${failed} שלבים נכשלו. אפשר ללחוץ שוב על «הגדרה אוטומטית» או לצלם את הרשימה ולשלוח.`, "err");
+    }
+  } catch (error) {
+    const { text } = friendlyError(error);
+    setStatus(setupStatus, text, "err");
+  } finally {
+    settingUp = false;
+    connectBtn.disabled = false;
+    disconnectBtn.disabled = false;
+    setInstallEnabled();
+  }
+}
+
+setupBtn.addEventListener("click", () => void doSetup());
 
 probeDownloadBtn.addEventListener("click", () => {
   if (lastProbeText) downloadText(lastProbeText, "jdrive-hab-probe");

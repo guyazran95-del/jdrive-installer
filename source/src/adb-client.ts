@@ -779,12 +779,37 @@ echo "===== סוף הדאמפ ====="
 
 
 const HAB_PROBE_ASSET = "hab-probe";
-const HAB_PROBE_REMOTE = "/data/local/tmp/jdrive-hab-probe";
+const HAB_PROBE_REMOTE = "/data/local/tmp/jdhab";
 const HAB_PROBE_OUT = "/data/local/tmp/jdrive-hab-probe.txt";
 const HAB_PROBE_RUN = "/data/local/tmp/jdrive-hab-probe-run.txt";
+const JCONFIG_MARK = "/data/local/tmp/jdrive-jconfig-disabled";
 const JCONFIG_PKG = "com.frodrigues.jconfig";
-const JDRIVE_DEBUG_PKG = "com.azran.jdrive.debug";
-const JDRIVE_RELEASE_PKG = "com.azran.jdrive";
+export const JDRIVE_PKG = "com.azran.jdrive";
+export const JDRIVE_MAIN = "com.azran.jdrive/.ui.MainActivity";
+export const JDRIVE_A11Y = "com.azran.jdrive/com.azran.jdrive.gesture.GestureAccessibilityService";
+
+const q = (s: string) => s.replace(/'/g, "'\\''");
+
+/** Rejects (never hangs) after [ms]. The underlying ADB process may linger; we move on. */
+export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`timeout ${ms}ms: ${label}`)), ms);
+    p.then(
+      (v) => { clearTimeout(t); resolve(v); },
+      (e) => { clearTimeout(t); reject(e); },
+    );
+  });
+}
+
+/** shellText with a hard timeout; returns "[timeout…]" text instead of throwing. */
+async function shellSafe(session: CarSession, script: string, ms = 20000): Promise<string> {
+  try {
+    return await withTimeout(shellText(session, ["sh", "-c", script]), ms, script.slice(0, 40));
+  } catch (error) {
+    if (looksLikeDisconnect(error)) throw error;
+    return `[${errorMessage(error)}]`;
+  }
+}
 
 async function pushBytes(
   session: CarSession,
@@ -805,8 +830,8 @@ async function pushBytes(
 }
 
 async function loadHabProbeBinary(): Promise<Uint8Array> {
-  const url = new URL(`${HAB_PROBE_ASSET}?v=9`, document.baseURI).href;
-  const res = await fetch(url);
+  const url = new URL(`${HAB_PROBE_ASSET}?v=10`, document.baseURI).href;
+  const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${HAB_PROBE_ASSET}: HTTP ${res.status}`);
   }
@@ -817,133 +842,343 @@ async function loadHabProbeBinary(): Promise<Uint8Array> {
   return bytes;
 }
 
+export interface ProbeControl {
+  stopRequested: boolean;
+}
+
+/** Re-enables JConfig if an earlier probe run disabled it and never got to restore it. */
+export async function restoreJConfig(session: CarSession): Promise<string> {
+  return shellSafe(
+    session,
+    `if [ -f '${JCONFIG_MARK}' ]; then pm enable --user 0 '${JCONFIG_PKG}' 2>&1; pm enable '${JCONFIG_PKG}' 2>&1; rm -f '${JCONFIG_MARK}'; echo "JConfig re-enabled"; else echo "JConfig was not disabled by us"; fi
+pm list packages -d 2>/dev/null | grep -c jconfig | sed 's/^/disabled-jconfig-count=/'`,
+    15000,
+  );
+}
+
 /**
- * HAB-PROTOCOL.md §9 probe over WebUSB.
- * Force-stops JConfig (does not uninstall), pushes a small arm64 helper,
- * runs VC_OPEN/RECV/VC_CLOSE on MMIDs 201–204, returns the text report.
+ * HAB probe, v10. Never blocks the page:
+ *  - JConfig is force-stopped; if its :camera process comes back it is disabled for the duration and ALWAYS re-enabled.
+ *  - The native probe runs in the background on the car with per-stage and global timeouts.
+ *  - Output is polled every second with short, individually time-limited commands and streamed through [onLog].
+ *  - The returned text contains whatever was collected, even when stopped early or on error.
  */
 export async function runHabProtocolProbe(
   session: CarSession,
-  onStatus?: StatusFn,
+  opts: {
+    onStatus?: StatusFn;
+    onLog?: (fullText: string) => void;
+    control?: ProbeControl;
+  } = {},
 ): Promise<string> {
-  const started = new Date().toISOString();
-  const q = (s: string) => s.replace(/'/g, "'\\''");
-  const sections: string[] = [
-    "JDrive HAB protocol probe (WebUSB installer v9)",
-    `time: ${started}`,
+  const { onStatus, onLog, control } = opts;
+  const lines: string[] = [
+    "JDrive HAB protocol probe (WebUSB installer v10)",
+    `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
     `manufacturer: ${session.info.manufacturer || ""}`,
     `serial: ${session.info.serial || ""}`,
     `product: ${session.info.product || ""}`,
     `build: ${session.info.buildId || ""}`,
-    "note: force-stopped JConfig/JDrive recorder processes; nothing was uninstalled",
     "",
   ];
+  const emit = (t: string) => { lines.push(t); onLog?.(lines.join("\n")); };
+  const stopped = () => Boolean(control?.stopRequested);
+  let disabledJConfig = false;
 
-  onStatus?.("עוצרים את ההקלטה של JConfig (force-stop, בלי הסרה)…");
-  const stopCmd = `
-set +e
-echo "===== force-stop (no uninstall) ====="
-echo "before:"
-ps -A 2>/dev/null | grep -E 'frodrigues|jconfig|azran.jdrive' || true
-am force-stop '${q(JCONFIG_PKG)}' 2>&1 || true
-am force-stop '${q(JDRIVE_DEBUG_PKG)}' 2>&1 || true
-am force-stop '${q(JDRIVE_RELEASE_PKG)}' 2>&1 || true
-sleep 1
-echo "after:"
-ps -A 2>/dev/null | grep -E 'frodrigues|jconfig|azran.jdrive' || echo "(none running)"
-echo "camera=$(pidof -s com.frodrigues.jconfig:camera 2>/dev/null || echo none)"
-`.trim();
-  const stopOut = await shellText(session, ["sh", "-c", stopCmd]);
-  sections.push(stopOut.trim(), "");
-
-  onStatus?.("דוחפים את כלי הבדיקה לרכב…");
   try {
-    const bytes = await loadHabProbeBinary();
-    await pushBytes(session, HAB_PROBE_REMOTE, bytes, 0o755);
-  } catch (error) {
-    if (looksLikeDisconnect(error)) throw error;
-    throw new InstallerError(
-      "push-failed",
-      "Failed to push the HAB probe helper to the head unit.",
-      errorMessage(error),
+    onStatus?.("מנקים מצב קודם ועוצרים את JConfig…");
+    emit("===== restore stale state =====");
+    emit((await restoreJConfig(session)).trim());
+
+    emit("===== stop JConfig =====");
+    emit((await shellSafe(session, `ps -A 2>/dev/null | grep -E 'frodrigues|jconfig' || echo "(jconfig not running)"`, 8000)).trim());
+    for (let attempt = 1; attempt <= 3 && !stopped(); attempt++) {
+      const out = await shellSafe(
+        session,
+        `am stopservice -n '${JCONFIG_PKG}/.services.DvrRecordingService' 2>&1 | head -2
+am force-stop '${JCONFIG_PKG}' 2>&1
+sleep 1
+echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"
+echo "main_pid=$(pidof '${JCONFIG_PKG}' 2>/dev/null || echo none)"`,
+        12000,
+      );
+      emit(`force-stop attempt ${attempt}: ${out.trim().replace(/\n/g, " | ")}`);
+      if (/camera_pid=none/.test(out)) break;
+      if (attempt === 3 && !/camera_pid=none/.test(out)) {
+        emit("JConfig :camera keeps coming back; disabling the package temporarily (it will be re-enabled automatically)");
+        const dis = await shellSafe(
+          session,
+          `echo 1 > '${JCONFIG_MARK}'
+pm disable-user --user 0 '${JCONFIG_PKG}' 2>&1
+am force-stop '${JCONFIG_PKG}' 2>&1
+for p in $(pidof '${JCONFIG_PKG}:camera' '${JCONFIG_PKG}' 2>/dev/null); do kill -9 $p 2>/dev/null; done
+sleep 1
+echo "camera_pid=$(pidof '${JCONFIG_PKG}:camera' 2>/dev/null || echo none)"`,
+          15000,
+        );
+        disabledJConfig = true;
+        emit(dis.trim());
+      }
+    }
+
+    if (stopped()) {
+      emit("stopped by user before the probe started");
+      return lines.join("\n") + "\n";
+    }
+
+    onStatus?.("דוחפים את כלי הבדיקה לרכב…");
+    try {
+      const bytes = await withTimeout(loadHabProbeBinary(), 30000, "fetch hab-probe");
+      await withTimeout(pushBytes(session, HAB_PROBE_REMOTE, bytes, 0o755), 30000, "push hab-probe");
+      emit(`pushed hab-probe (${bytes.byteLength} bytes)`);
+    } catch (error) {
+      if (looksLikeDisconnect(error)) throw error;
+      emit(`PUSH FAILED: ${errorMessage(error)}`);
+      return lines.join("\n") + "\n";
+    }
+
+    onStatus?.("מריצים את הבדיקה ברקע ברכב (מוגבלת בזמן, עד כ־40 שניות)…");
+    const start = await shellSafe(
+      session,
+      `chmod 755 '${q(HAB_PROBE_REMOTE)}' 2>/dev/null
+rm -f '${q(HAB_PROBE_OUT)}' '${q(HAB_PROBE_RUN)}'
+for p in $(pidof jdhab 2>/dev/null); do kill -9 $p 2>/dev/null; done
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -s KILL 75"
+( $T '${q(HAB_PROBE_REMOTE)}' > '${q(HAB_PROBE_RUN)}' 2>&1 < /dev/null & )
+sleep 1
+if ! pidof jdhab >/dev/null 2>&1 && ! grep -q "probe v10" '${q(HAB_PROBE_RUN)}' 2>/dev/null; then
+  echo "direct exec did not start; trying linker64"
+  ( $T /system/bin/linker64 '${q(HAB_PROBE_REMOTE)}' > '${q(HAB_PROBE_RUN)}' 2>&1 < /dev/null & )
+  sleep 1
+fi
+echo started`,
+      12000,
     );
+    emit("===== probe =====");
+    emit(`launcher: ${start.trim().replace(/\n/g, " | ")}`);
+
+    // Poll the output file; every poll is short and time-limited.
+    const base = lines.slice();
+    const deadline = Date.now() + 100_000;
+    let failures = 0;
+    let lastBody = "";
+    while (Date.now() < deadline) {
+      if (stopped()) { emit("stopped by user"); break; }
+      let out = "";
+      try {
+        out = await withTimeout(
+          shellText(session, ["sh", "-c", `cat '${q(HAB_PROBE_RUN)}' 2>/dev/null; echo "__ALIVE=$(pidof jdhab >/dev/null 2>&1 && echo 1 || echo 0)"`]),
+          6000,
+          "poll",
+        );
+        failures = 0;
+      } catch (error) {
+        if (looksLikeDisconnect(error)) throw error;
+        failures += 1;
+        if (failures >= 5) { emit("ADB stopped answering; giving up polling"); break; }
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      const m = out.match(/__ALIVE=(\d)/);
+      const alive = m ? m[1] === "1" : false;
+      const body = out.replace(/__ALIVE=\d\s*$/, "");
+      if (body !== lastBody) {
+        lastBody = body;
+        lines.length = 0;
+        lines.push(...base, body.trimEnd());
+        onLog?.(lines.join("\n"));
+      }
+      if (!alive) break;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    lines.length = 0;
+    lines.push(...base, lastBody.trimEnd());
+    return lines.join("\n") + "\n";
+  } catch (error) {
+    emit(`ERROR: ${errorMessage(error)}`);
+    return lines.join("\n") + "\n";
+  } finally {
+    // Always: kill the probe and give JConfig back.
+    try {
+      const tail = await shellSafe(
+        session,
+        `for p in $(pidof jdhab 2>/dev/null); do kill -9 $p 2>/dev/null; done
+cat '${q(HAB_PROBE_RUN)}' 2>/dev/null | tail -n 5 >/dev/null
+if [ -f '${JCONFIG_MARK}' ]; then pm enable --user 0 '${JCONFIG_PKG}' 2>&1; pm enable '${JCONFIG_PKG}' 2>&1; rm -f '${JCONFIG_MARK}'; echo "JConfig re-enabled"; fi
+echo "jconfig_disabled_now=$(pm list packages -d 2>/dev/null | grep -c jconfig)"`,
+        15000,
+      );
+      emit(`===== cleanup =====\n${tail.trim()}${disabledJConfig ? "\n(JConfig was disabled during the probe and has been re-enabled)" : ""}`);
+    } catch (error) {
+      emit(`cleanup error: ${errorMessage(error)} - open the installer again and press "שחזר JConfig"`);
+    }
+    onLog?.(lines.join("\n"));
   }
+}
 
-  onStatus?.("מריצים את בדיקת ה־HAB (עד כ־45 שניות אם הערוצים תפוסים)…");
-  const runCmd = `
-set +e
-chmod 755 '${q(HAB_PROBE_REMOTE)}' 2>/dev/null
-rm -f '${q(HAB_PROBE_OUT)}' '${q(HAB_PROBE_RUN)}'
-echo "===== hab-probe binary ====="
-ls -lZ '${q(HAB_PROBE_REMOTE)}' 2>&1
-echo "===== run ====="
-'${q(HAB_PROBE_REMOTE)}' > '${q(HAB_PROBE_RUN)}' 2>&1
-ec=$?
-echo "__PROBE_EXIT=$ec"
-if [ "$ec" -ne 0 ]; then
-  echo "direct exec failed, trying linker64…"
-  /system/bin/linker64 '${q(HAB_PROBE_REMOTE)}' >> '${q(HAB_PROBE_RUN)}' 2>&1
-  ec=$?
-  echo "__LINKER_EXIT=$ec"
-fi
-echo "__PROBE_STDOUT__"
-cat '${q(HAB_PROBE_RUN)}' 2>/dev/null
-echo "__END_PROBE_STDOUT__"
-echo "__PROBE_FILE__"
-if [ -f '${q(HAB_PROBE_OUT)}' ]; then cat '${q(HAB_PROBE_OUT)}'; else echo "(no ${HAB_PROBE_OUT})"; fi
-echo "__END_PROBE_FILE__"
-`.trim();
-  let runOut = await shellText(session, ["sh", "-c", runCmd]);
-  sections.push(runOut.trim(), "");
+// ---------------------------------------------------------------------------
+// Post-install setup (JDrive 0.3.1): permissions, appops, accessibility, battery, start.
+// ---------------------------------------------------------------------------
 
-  const directFailed =
-    /__PROBE_EXIT=([1-9]\d*)/.test(runOut) &&
-    !/VC_OPEN ok|open: ok|RECV ok|open FAILED/.test(runOut);
+export type StepState = "pending" | "run" | "ok" | "warn" | "fail";
+export interface SetupStep {
+  id: string;
+  title: string;
+  state: StepState;
+  detail: string;
+}
 
-  if (directFailed || (!/open: ok|open FAILED|VC_OPEN/.test(runOut))) {
-    onStatus?.("מנסים נתיב חלופי דרך האפליקציה שהותקנה (app_process)…");
-    const fallback = `
-set +e
-PKG='${q(JDRIVE_DEBUG_PKG)}'
-APK=\$(pm path "\$PKG" 2>/dev/null | head -n 1 | sed 's/^package://')
-if [ -z "\$APK" ]; then
-  PKG='${q(JDRIVE_RELEASE_PKG)}'
-  APK=\$(pm path "\$PKG" 2>/dev/null | head -n 1 | sed 's/^package://')
-fi
-echo "===== app_process fallback ====="
-echo "pkg=\$PKG apk=\$APK"
-if [ -z "\$APK" ]; then
-  echo "JDrive is not installed — install it first, then run the probe again."
-  exit 0
-fi
-LIBDIR=\$(dirname "\$APK")/lib/arm64
-if [ ! -d "\$LIBDIR" ]; then
-  LIBDIR=\$(dirname "\$APK")/lib/arm64-v8a
-fi
-SO=\$(find "\$(dirname "\$APK")" /data/app -name libjdrive_camera.so 2>/dev/null | head -n 1)
-if [ -n "\$SO" ]; then LIBDIR=\$(dirname "\$SO"); fi
-echo "libdir=\$LIBDIR so=\$SO"
-ls -l "\$LIBDIR" 2>&1 | head
-mkdir -p /data/local/tmp/dalvik-cache
-export ANDROID_DATA=/data/local/tmp
-export CLASSPATH="\$APK"
-export LD_LIBRARY_PATH="\$LIBDIR:\${LD_LIBRARY_PATH}"
-rm -f '${q(HAB_PROBE_OUT)}' '${q(HAB_PROBE_RUN)}'
-app_process /system/bin com.azran.jdrive.camera.HabIoctlProbe > '${q(HAB_PROBE_RUN)}' 2>&1
-echo "__APP_PROCESS_EXIT=\$?"
-echo "__APP_PROCESS_STDOUT__"
-cat '${q(HAB_PROBE_RUN)}' 2>/dev/null
-echo "__END_APP_PROCESS_STDOUT__"
-echo "__PROBE_FILE__"
-if [ -f '${q(HAB_PROBE_OUT)}' ]; then cat '${q(HAB_PROBE_OUT)}'; else echo "(no ${HAB_PROBE_OUT})"; fi
-echo "__END_PROBE_FILE__"
-`.trim();
-    const fbOut = await shellText(session, ["sh", "-c", fallback]);
-    sections.push(fbOut.trim(), "");
-    runOut += "\n" + fbOut;
+const RUNTIME_PERMS = [
+  "android.permission.ACCESS_FINE_LOCATION",
+  "android.permission.ACCESS_COARSE_LOCATION",
+  "android.permission.ACCESS_BACKGROUND_LOCATION",
+  "android.permission.CAMERA",
+  "android.permission.READ_EXTERNAL_STORAGE",
+  "android.permission.WRITE_EXTERNAL_STORAGE",
+  "android.permission.POST_NOTIFICATIONS",
+  "android.permission.RECORD_AUDIO",
+];
+
+const APPOPS = [
+  "SYSTEM_ALERT_WINDOW",
+  "WRITE_SETTINGS",
+  "MANAGE_EXTERNAL_STORAGE",
+  "RUN_IN_BACKGROUND",
+  "RUN_ANY_IN_BACKGROUND",
+  "START_FOREGROUND",
+  "GET_USAGE_STATS",
+];
+
+export function freshSetupSteps(): SetupStep[] {
+  return [
+    { id: "installed", title: "JDrive מותקן (גרסה)", state: "pending", detail: "" },
+    { id: "secure", title: "הרשאת מערכת מורחבת (WRITE_SECURE_SETTINGS)", state: "pending", detail: "" },
+    { id: "runtime", title: "הרשאות: מיקום, מצלמה, אחסון, התראות", state: "pending", detail: "" },
+    { id: "appops", title: "הרשאות מיוחדות: חלון צף, הגדרות, רקע, אחסון מלא", state: "pending", detail: "" },
+    { id: "a11y", title: "שירות נגישות של JDrive (מוסיף, לא דורס)", state: "pending", detail: "" },
+    { id: "battery", title: "פטור מחיסכון בסוללה", state: "pending", detail: "" },
+    { id: "start", title: "הפעלת JDrive", state: "pending", detail: "" },
+  ];
+}
+
+/**
+ * Runs the post-install checklist. [onStep] fires whenever a step changes.
+ * Every step is time-limited and verified by reading the state back.
+ */
+export async function runPostInstall(
+  session: CarSession,
+  onStep: (steps: SetupStep[]) => void,
+): Promise<SetupStep[]> {
+  const steps = freshSetupSteps();
+  const by = (id: string) => steps.find((s) => s.id === id)!;
+  const set = (id: string, state: StepState, detail = "") => {
+    const s = by(id);
+    s.state = state;
+    s.detail = detail;
+    onStep(steps.map((x) => ({ ...x })));
+  };
+  onStep(steps.map((x) => ({ ...x })));
+  const P = JDRIVE_PKG;
+
+  // 0. installed?
+  set("installed", "run");
+  const ver = await shellSafe(session, `dumpsys package ${P} 2>/dev/null | grep -E 'versionName=|versionCode=' | head -2`, 15000);
+  const vn = ver.match(/versionName=(\S+)/)?.[1];
+  const vc = ver.match(/versionCode=(\d+)/)?.[1];
+  if (!vn) {
+    set("installed", "fail", "JDrive לא נמצא ברכב. התקינו אותו קודם.");
+    for (const s of steps) if (s.state === "pending") { s.state = "fail"; s.detail = "דולג"; }
+    onStep(steps.map((x) => ({ ...x })));
+    return steps;
   }
+  set("installed", "ok", `${vn} (קוד ${vc ?? "?"})`);
 
-  return sections.join("\n").trim() + "\n";
+  // 1. WRITE_SECURE_SETTINGS
+  set("secure", "run");
+  const sec = await shellSafe(
+    session,
+    `pm grant ${P} android.permission.WRITE_SECURE_SETTINGS 2>&1
+dumpsys package ${P} 2>/dev/null | grep -E 'WRITE_SECURE_SETTINGS: granted=' | head -1`,
+    20000,
+  );
+  if (/WRITE_SECURE_SETTINGS: granted=true/.test(sec)) set("secure", "ok", "ניתנה");
+  else set("secure", "fail", sec.trim().slice(0, 300) || "לא ניתנה");
+
+  // 2. runtime permissions
+  set("runtime", "run");
+  const rt = await shellSafe(
+    session,
+    RUNTIME_PERMS.map((p) => `pm grant ${P} ${p} >/dev/null 2>&1`).join("\n") +
+      `\ndumpsys package ${P} 2>/dev/null | grep -E 'android.permission.(ACCESS_FINE_LOCATION|ACCESS_COARSE_LOCATION|ACCESS_BACKGROUND_LOCATION|CAMERA|READ_EXTERNAL_STORAGE|WRITE_EXTERNAL_STORAGE|POST_NOTIFICATIONS|RECORD_AUDIO): granted='`,
+    30000,
+  );
+  const granted = (rt.match(/granted=true/g) || []).length;
+  const denied = (rt.match(/granted=false/g) || []).length;
+  if (denied === 0 && granted > 0) set("runtime", "ok", `${granted} הרשאות ניתנו`);
+  else if (granted > 0) set("runtime", "warn", `${granted} ניתנו, ${denied} לא (ייתכן שלא נתמכות בגרסת האנדרואיד הזאת)`);
+  else set("runtime", "fail", rt.trim().slice(0, 300) || "לא ניתנו הרשאות");
+
+  // 3. appops
+  set("appops", "run");
+  const ops = await shellSafe(
+    session,
+    APPOPS.map((o) => `appops set ${P} ${o} allow >/dev/null 2>&1 || cmd appops set ${P} ${o} allow >/dev/null 2>&1`).join("\n") +
+      `\n` + APPOPS.slice(0, 4).map((o) => `echo "${o}=$(appops get ${P} ${o} 2>&1 | head -1)"`).join("\n"),
+    25000,
+  );
+  const okOps = (ops.match(/=.*: allow/g) || []).length;
+  if (/SYSTEM_ALERT_WINDOW=.*allow/.test(ops) && okOps >= 3) set("appops", "ok", `${okOps}/4 מאומתות`);
+  else if (okOps > 0) set("appops", "warn", ops.trim().replace(/\n/g, " | ").slice(0, 300));
+  else set("appops", "fail", ops.trim().replace(/\n/g, " | ").slice(0, 300));
+
+  // 4. accessibility: append, never overwrite
+  set("a11y", "run");
+  const svc = JDRIVE_A11Y;
+  const acc = await shellSafe(
+    session,
+    `CUR=$(settings get secure enabled_accessibility_services 2>/dev/null)
+echo "before=$CUR"
+case "$CUR" in
+  *"${svc}"*) echo "already-present" ;;
+  ""|null) settings put secure enabled_accessibility_services "${svc}" ;;
+  *) settings put secure enabled_accessibility_services "$CUR:${svc}" ;;
+esac
+settings put secure accessibility_enabled 1
+echo "after=$(settings get secure enabled_accessibility_services)"
+echo "master=$(settings get secure accessibility_enabled)"`,
+    20000,
+  );
+  const after = acc.match(/after=(.*)/)?.[1] ?? "";
+  const master = acc.match(/master=(\d)/)?.[1];
+  const before = acc.match(/before=(.*)/)?.[1] ?? "";
+  if (after.includes(svc) && master === "1") {
+    // Give the framework a moment to bind, then confirm it is bound.
+    await new Promise((r) => setTimeout(r, 1500));
+    const bound = await shellSafe(session, `dumpsys accessibility 2>/dev/null | grep -c 'azran.jdrive'`, 12000);
+    const n = parseInt(bound.trim(), 10);
+    const keptOthers = before && before !== "null" ? " · שירותים קיימים נשמרו" : "";
+    set("a11y", "ok", (n > 0 ? "פעיל ומחובר" : "הוגדר, יתחבר בהפעלת האפליקציה") + keptOthers);
+  } else set("a11y", "fail", acc.trim().replace(/\n/g, " | ").slice(0, 300));
+
+  // 5. battery whitelist
+  set("battery", "run");
+  const bat = await shellSafe(
+    session,
+    `dumpsys deviceidle whitelist +${P} 2>&1 | head -2
+dumpsys deviceidle whitelist 2>/dev/null | grep -c ${P}`,
+    15000,
+  );
+  const batN = parseInt(bat.trim().split("\n").pop() || "0", 10);
+  if (batN > 0) set("battery", "ok", "ברשימה הלבנה");
+  else set("battery", "warn", bat.trim().replace(/\n/g, " | ").slice(0, 200) || "לא אומת");
+
+  // 6. start
+  set("start", "run");
+  const st = await shellSafe(session, `am start -n ${JDRIVE_MAIN} 2>&1 | head -4`, 15000);
+  if (/Error|Exception|does not exist/i.test(st)) set("start", "fail", st.trim().replace(/\n/g, " | ").slice(0, 300));
+  else set("start", "ok", "נשלחה פקודת הפעלה");
+
+  return steps;
 }
