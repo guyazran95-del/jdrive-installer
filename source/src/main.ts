@@ -39,6 +39,8 @@ const probeStatus = document.querySelector("#probe-status") as HTMLParagraphElem
 const probeOutput = document.querySelector("#probe-output") as HTMLPreElement;
 const probeStopBtn = document.querySelector("#probe-stop-btn") as HTMLButtonElement;
 const jconfigRestoreBtn = document.querySelector("#jconfig-restore-btn") as HTMLButtonElement;
+const setupCard = document.querySelector("#setup-card") as HTMLElement;
+const setupSummary = document.querySelector("#setup-summary") as HTMLDivElement;
 const setupBtn = document.querySelector("#setup-btn") as HTMLButtonElement;
 const setupList = document.querySelector("#setup-list") as HTMLUListElement;
 const setupStatus = document.querySelector("#setup-status") as HTMLParagraphElement;
@@ -53,9 +55,9 @@ let dumping = false;
 let lastDumpText = "";
 let lastProbeText = "";
 let probing = false;
-const BUNDLED_APK_URL = "JDrive-0.3.1.apk?v=10";
-const BUNDLED_APK_NAME = "JDrive-0.3.1.apk";
-const BUNDLED_APK_LABEL = "JDrive 0.3.1";
+const BUNDLED_APK_URL = "JDrive-0.3.2.apk?v=11";
+const BUNDLED_APK_NAME = "JDrive-0.3.2.apk";
+const BUNDLED_APK_LABEL = "JDrive 0.3.2";
 let bundledFile: File | undefined;
 
 const hebrew: Record<string, string> = {
@@ -171,7 +173,7 @@ async function loadBundledApk(): Promise<void> {
   });
   if (!selectedFile) {
     fileLabel.textContent = BUNDLED_APK_LABEL;
-    fileMeta.textContent = `${formatBytes(bundledFile.size)} · הכלול באתר (v10)`;
+    fileMeta.textContent = `${formatBytes(bundledFile.size)} · הכלול באתר (v11)`;
   }
   setInstallEnabled();
 }
@@ -534,6 +536,7 @@ jconfigRestoreBtn.addEventListener("click", () => {
 });
 
 function renderSetup(steps: SetupStep[]) {
+  setupCard.hidden = false;
   setupList.hidden = false;
   setupList.innerHTML = "";
   const icon: Record<string, string> = { pending: "○", run: "…", ok: "✓", warn: "!", fail: "✗" };
@@ -556,6 +559,10 @@ function renderSetup(steps: SetupStep[]) {
 renderSetup(freshSetupSteps());
 setupList.hidden = true;
 
+function scrollToSetup() {
+  setupCard.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
 async function doSetup(): Promise<void> {
   if (!session || settingUp) return;
   settingUp = true;
@@ -563,8 +570,21 @@ async function doSetup(): Promise<void> {
   connectBtn.disabled = true;
   disconnectBtn.disabled = true;
   setStatus(setupStatus, "מגדירים הרשאות ונגישות ברכב…", "warn");
+  setupSummary.hidden = true;
+  renderSetup(freshSetupSteps());
+  scrollToSetup();
   try {
     const steps = await runPostInstall(session, renderSetup);
+    const allOk = steps.every((s) => s.state === "ok");
+    const failedA11y = steps.find((s) => s.id === "a11y")?.state === "fail";
+    setupSummary.hidden = false;
+    setupSummary.className = `setup-summary ${steps.some((s) => s.state === "fail") ? "setup-summary-fail" : allOk ? "setup-summary-ok" : "setup-summary-warn"}`;
+    setupSummary.textContent = steps.some((s) => s.state === "fail")
+      ? `✗ ההגדרה לא הושלמה${failedA11y ? " — שירות הנגישות לא הופעל" : ""}. צלמו את המסך הזה ושלחו.`
+      : allOk
+        ? "✓ הכול הוגדר ואומת. JDrive מוכן — אפשר לחזור ליחידה ולנסות את המחוות."
+        : "! ההגדרה הושלמה עם הערות. צלמו את הרשימה ושלחו.";
+    scrollToSetup();
     const failed = steps.filter((s) => s.state === "fail").length;
     const warned = steps.filter((s) => s.state === "warn").length;
     if (failed === 0) {

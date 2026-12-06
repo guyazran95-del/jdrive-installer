@@ -1,3 +1,4 @@
+import A11Y_ENABLE_SCRIPT from "./a11y-enable.sh?raw";
 import { Adb, AdbDaemonTransport } from "@yume-chan/adb";
 import AdbWebCredentialStore from "@yume-chan/adb-credential-web";
 import {
@@ -1082,18 +1083,24 @@ export async function runPostInstall(
   onStep(steps.map((x) => ({ ...x })));
   const P = JDRIVE_PKG;
 
-  // 0. installed?
+  // 0. installed? `pm path` first (authoritative right after install), retry while the package manager settles.
   set("installed", "run");
-  const ver = await shellSafe(session, `dumpsys package ${P} 2>/dev/null | grep -E 'versionName=|versionCode=' | head -2`, 15000);
-  const vn = ver.match(/versionName=(\S+)/)?.[1];
-  const vc = ver.match(/versionCode=(\d+)/)?.[1];
-  if (!vn) {
-    set("installed", "fail", "JDrive לא נמצא ברכב. התקינו אותו קודם.");
-    for (const s of steps) if (s.state === "pending") { s.state = "fail"; s.detail = "דולג"; }
+  let pmPath = "";
+  for (let i = 0; i < 4; i++) {
+    pmPath = await shellSafe(session, `pm path ${P} 2>&1`, 15000);
+    if (/package:/.test(pmPath)) break;
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  if (!/package:/.test(pmPath)) {
+    set("installed", "fail", "JDrive לא מותקן ברכב. לחצו קודם על «התקנת JDrive» ואז על «הגדרה אוטומטית».");
+    for (const s of steps) if (s.state === "pending") { s.state = "fail"; s.detail = "דולג — JDrive לא מותקן"; }
     onStep(steps.map((x) => ({ ...x })));
     return steps;
   }
-  set("installed", "ok", `${vn} (קוד ${vc ?? "?"})`);
+  const ver = await shellSafe(session, `dumpsys package ${P} 2>/dev/null | grep -E 'versionName=|versionCode=' | head -2`, 15000);
+  const vn = ver.match(/versionName=(\S+)/)?.[1];
+  const vc = ver.match(/versionCode=(\d+)/)?.[1];
+  set("installed", "ok", `גרסה ${vn ?? "?"} (קוד ${vc ?? "?"})`);
 
   // 1. WRITE_SECURE_SETTINGS
   set("secure", "run");
@@ -1133,34 +1140,20 @@ dumpsys package ${P} 2>/dev/null | grep -E 'WRITE_SECURE_SETTINGS: granted=' | h
   else if (okOps > 0) set("appops", "warn", ops.trim().replace(/\n/g, " | ").slice(0, 300));
   else set("appops", "fail", ops.trim().replace(/\n/g, " | ").slice(0, 300));
 
-  // 4. accessibility: append, never overwrite
+  // 4. accessibility: append, never overwrite; verify bound; retry with both name forms and a master toggle.
   set("a11y", "run");
-  const svc = JDRIVE_A11Y;
-  const acc = await shellSafe(
-    session,
-    `CUR=$(settings get secure enabled_accessibility_services 2>/dev/null)
-echo "before=$CUR"
-case "$CUR" in
-  *"${svc}"*) echo "already-present" ;;
-  ""|null) settings put secure enabled_accessibility_services "${svc}" ;;
-  *) settings put secure enabled_accessibility_services "$CUR:${svc}" ;;
-esac
-settings put secure accessibility_enabled 1
-echo "after=$(settings get secure enabled_accessibility_services)"
-echo "master=$(settings get secure accessibility_enabled)"`,
-    20000,
-  );
-  const after = acc.match(/after=(.*)/)?.[1] ?? "";
-  const master = acc.match(/master=(\d)/)?.[1];
+  const acc = await shellSafe(session, A11Y_ENABLE_SCRIPT, 60000);
+  const fin = acc.match(/FINAL: enabled=(\d+) bound=(\d+) master=(\d)/);
   const before = acc.match(/before=(.*)/)?.[1] ?? "";
-  if (after.includes(svc) && master === "1") {
-    // Give the framework a moment to bind, then confirm it is bound.
-    await new Promise((r) => setTimeout(r, 1500));
-    const bound = await shellSafe(session, `dumpsys accessibility 2>/dev/null | grep -c 'azran.jdrive'`, 12000);
-    const n = parseInt(bound.trim(), 10);
-    const keptOthers = before && before !== "null" ? " · שירותים קיימים נשמרו" : "";
-    set("a11y", "ok", (n > 0 ? "פעיל ומחובר" : "הוגדר, יתחבר בהפעלת האפליקציה") + keptOthers);
-  } else set("a11y", "fail", acc.trim().replace(/\n/g, " | ").slice(0, 300));
+  const kept = before && before !== "null" ? " · שירותים קיימים נשמרו" : "";
+  const tries = (acc.match(/try\d-[a-z-]+/g) || []).length;
+  if (fin && Number(fin[2]) >= 1) {
+    set("a11y", "ok", `פעיל ומחובר${tries > 1 ? ` (ניסיון ${tries})` : ""}${kept}`);
+  } else if (fin && Number(fin[1]) >= 1 && fin[3] === "1") {
+    set("a11y", "warn", `הופעל בהגדרות, ממתין לחיבור (ייבדק שוב אחרי הפעלת האפליקציה)${kept}`);
+  } else {
+    set("a11y", "fail", acc.trim().replace(/\n/g, " | ").slice(-400));
+  }
 
   // 5. battery whitelist
   set("battery", "run");
@@ -1179,6 +1172,20 @@ dumpsys deviceidle whitelist 2>/dev/null | grep -c ${P}`,
   const st = await shellSafe(session, `am start -n ${JDRIVE_MAIN} 2>&1 | head -4`, 15000);
   if (/Error|Exception|does not exist/i.test(st)) set("start", "fail", st.trim().replace(/\n/g, " | ").slice(0, 300));
   else set("start", "ok", "נשלחה פקודת הפעלה");
+
+  // 7. final re-check: the app also enables its own service when it starts.
+  if (by("a11y").state !== "ok") {
+    await new Promise((r) => setTimeout(r, 3500));
+    const again = await shellSafe(
+      session,
+      `echo "bound=$(( $(dumpsys accessibility 2>/dev/null | grep -ci 'label=JDrive') + $(dumpsys activity services com.azran.jdrive 2>/dev/null | grep -c 'ServiceRecord.*GestureAccessibilityService') ))"; echo "enabled=$(settings get secure enabled_accessibility_services 2>/dev/null | grep -c com.azran.jdrive)"; echo "master=$(settings get secure accessibility_enabled)"`,
+      15000,
+    );
+    if (/bound=[1-9]/.test(again)) set("a11y", "ok", "פעיל ומחובר (אחרי הפעלת האפליקציה)");
+    else if (by("a11y").state === "fail" && /enabled=[1-9]/.test(again) && /master=1/.test(again)) {
+      set("a11y", "warn", "הופעל בהגדרות אבל הנגישות עדיין לא מחוברת. הפעילו מחדש את היחידה ובדקו שוב.");
+    }
+  }
 
   return steps;
 }
