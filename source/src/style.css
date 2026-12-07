@@ -315,3 +315,37 @@ h1 {
 
 .rec-picker { margin: 10px 0; }
 select.rec-input { appearance: auto; }
+
+.tools-heading {
+  margin: 28px 0 12px;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 0.92rem;
+  letter-spacing: 0.04em;
+}
+
+.card-tools {
+  opacity: 0.92;
+}
+
+.advanced {
+  margin-top: 18px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px dashed rgba(255, 255, 255, 0.16);
+  background: rgba(0, 0, 0, 0.15);
+}
+
+.advanced summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.advanced .hint { margin-top: 8px; }
+
+.file-label {
+  display: block;
+  font-weight: 600;
+  margin: 0 0 4px;
+}

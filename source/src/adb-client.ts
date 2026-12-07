@@ -92,6 +92,33 @@ export function isPmSuccess(output: string): boolean {
   return /success/i.test(output);
 }
 
+export function isSignatureMismatch(output: string): boolean {
+  return /INSTALL_FAILED_UPDATE_INCOMPATIBLE|INSTALL_FAILED_SHARED_USER_INCOMPATIBLE|signatures do not match already installed|Signature mismatch|inconsistent certificates/i.test(output);
+}
+
+export const AURORA_PKG = "com.aurora.store";
+export const JDRIVE_DEBUG_PKG = "com.azran.jdrive.debug";
+
+/** Best-effort uninstall of a known package name (no user input). */
+export async function uninstallPackage(session: CarSession, pkg: string): Promise<string> {
+  if (!/^[A-Za-z][A-Za-z0-9._]+$/.test(pkg)) {
+    return `refused: invalid package name`;
+  }
+  return shellSafe(
+    session,
+    `pm uninstall ${pkg} 2>&1
+pm path ${pkg} 2>&1`,
+    20000,
+  );
+}
+
+function packageGone(output: string): boolean {
+  // "Success" from pm uninstall, or pm path no longer prints "package:"
+  if (/success/i.test(output)) return true;
+  const pathLines = output.split("\n").filter((l) => /package:/.test(l) && !/uninstall/i.test(l));
+  return pathLines.length === 0;
+}
+
 async function readProp(adb: Adb, key: string): Promise<string | undefined> {
   try {
     const value = (await adb.getProp(key)).trim();
@@ -248,7 +275,12 @@ export async function connectToCar(onStatus?: StatusFn): Promise<CarSession> {
 export async function installApk(
   session: CarSession,
   file: File,
-  options?: { onStatus?: StatusFn; onProgress?: ProgressFn },
+  options?: {
+    onStatus?: StatusFn;
+    onProgress?: ProgressFn;
+    packageName?: string;
+    alsoUninstall?: string[];
+  },
 ): Promise<InstallResult> {
   if (!file.name.toLowerCase().endsWith(".apk")) {
     throw new InstallerError(
@@ -303,6 +335,16 @@ export async function installApk(
   let output = "";
   let sessionOutput = "";
   try {
+    // Remove leftover packages first (e.g. com.azran.jdrive.debug) so only the release app remains.
+    for (const extra of options?.alsoUninstall ?? []) {
+      const existing = await shellSafe(session, `pm path ${extra} 2>&1`, 15000);
+      if (/package:/.test(existing)) {
+        options?.onStatus?.(`Uninstalling leftover package ${extra}…`);
+        const un = await uninstallPackage(session, extra);
+        sessionOutput += `\n[uninstall leftover ${extra}]\n${un}`;
+      }
+    }
+
     // Best-effort clear of DISALLOW_INSTALL_APPS — helps fallback; SessionInstaller
     // does not rely on it.
     try {
@@ -412,6 +454,63 @@ export async function installApk(
           continue;
         }
         if (isPmSuccess(output)) break;
+      }
+    }
+
+    // If an existing install was signed with a different key, uninstall it and retry once
+    // while the APK and session-installer DEX are still on the unit.
+    if (
+      !isPmSuccess(output) &&
+      options?.packageName &&
+      isSignatureMismatch(`${sessionOutput}\n${output}`)
+    ) {
+      options?.onStatus?.(
+        `Existing ${options.packageName} has a different signature. Uninstalling it, then retrying…`,
+      );
+      const unOut = await uninstallPackage(session, options.packageName);
+      sessionOutput += `\n[uninstall ${options.packageName} due to signature mismatch]\n${unOut}`;
+      if (!packageGone(unOut) && /package:/.test(unOut)) {
+        options?.onStatus?.(`Uninstall of ${options.packageName} did not complete; see detail.`);
+      } else {
+        options?.onStatus?.("Installing via PackageInstaller session (app_process)…");
+        try {
+          output = await runSessionInstaller(session, remoteDex, remotePath);
+          sessionOutput += `\n[session-installer after uninstall]\n${output}`;
+        } catch (error) {
+          if (looksLikeDisconnect(error)) {
+            throw new InstallerError(
+              "disconnected",
+              "The USB connection dropped during session install. Check the cable and reconnect.",
+              errorMessage(error),
+            );
+          }
+          output = errorMessage(error);
+          sessionOutput += `\n[session-installer after uninstall]\n${output}`;
+        }
+        if (!isPmSuccess(output)) {
+          options?.onStatus?.(
+            "Session install did not report Success; falling back to pm install -r -d -g…",
+          );
+          try {
+            output = await shellText(session, [
+              "pm",
+              "install",
+              "-r",
+              "-d",
+              "-g",
+              remotePath,
+            ]);
+          } catch (error) {
+            if (looksLikeDisconnect(error)) {
+              throw new InstallerError(
+                "disconnected",
+                "The USB connection dropped during pm install. Check the cable and reconnect.",
+                errorMessage(error),
+              );
+            }
+            output = errorMessage(error);
+          }
+        }
       }
     }
   } finally {
@@ -1119,9 +1218,18 @@ export function freshSetupSteps(): SetupStep[] {
     { id: "secure", title: "הרשאת מערכת מורחבת (WRITE_SECURE_SETTINGS)", state: "pending", detail: "" },
     { id: "runtime", title: "הרשאות: מיקום, מצלמה, אחסון, התראות", state: "pending", detail: "" },
     { id: "appops", title: "הרשאות מיוחדות: חלון צף, הגדרות, רקע, אחסון מלא", state: "pending", detail: "" },
+    { id: "install-packages", title: "הרשאת התקנת אפליקציות מחנות JDrive (REQUEST_INSTALL_PACKAGES)", state: "pending", detail: "" },
     { id: "a11y", title: "שירות נגישות של JDrive (מוסיף, לא דורס)", state: "pending", detail: "" },
     { id: "battery", title: "פטור מחיסכון בסוללה", state: "pending", detail: "" },
     { id: "start", title: "הפעלת JDrive", state: "pending", detail: "" },
+  ];
+}
+
+export function freshFullSteps(): SetupStep[] {
+  return [
+    { id: "aurora", title: "התקנת Aurora Store 4.8.5", state: "pending", detail: "" },
+    { id: "jdrive-apk", title: "התקנת JDrive 0.4.0", state: "pending", detail: "" },
+    ...freshSetupSteps(),
   ];
 }
 
@@ -1132,8 +1240,9 @@ export function freshSetupSteps(): SetupStep[] {
 export async function runPostInstall(
   session: CarSession,
   onStep: (steps: SetupStep[]) => void,
+  existing?: SetupStep[],
 ): Promise<SetupStep[]> {
-  const steps = freshSetupSteps();
+  const steps = existing ?? freshSetupSteps();
   const by = (id: string) => steps.find((s) => s.id === id)!;
   const set = (id: string, state: StepState, detail = "") => {
     const s = by(id);
@@ -1201,6 +1310,23 @@ dumpsys package ${P} 2>/dev/null | grep -E 'WRITE_SECURE_SETTINGS: granted=' | h
   else if (okOps > 0) set("appops", "warn", ops.trim().replace(/\n/g, " | ").slice(0, 300));
   else set("appops", "fail", ops.trim().replace(/\n/g, " | ").slice(0, 300));
 
+  // 3b. REQUEST_INSTALL_PACKAGES so the in-app store can install APKs.
+  set("install-packages", "run");
+  const rip = await shellSafe(
+    session,
+    `appops set ${P} REQUEST_INSTALL_PACKAGES allow >/dev/null 2>&1 || cmd appops set ${P} REQUEST_INSTALL_PACKAGES allow >/dev/null 2>&1
+echo "REQUEST_INSTALL_PACKAGES=$(appops get ${P} REQUEST_INSTALL_PACKAGES 2>&1 | head -1)"
+echo "cmd=$(cmd appops get ${P} REQUEST_INSTALL_PACKAGES 2>&1 | head -1)"`,
+    20000,
+  );
+  if (/REQUEST_INSTALL_PACKAGES=.*allow/i.test(rip) || /cmd=.*allow/i.test(rip)) {
+    set("install-packages", "ok", "אושר");
+  } else if (/ignore|deny|error|Exception|timeout/i.test(rip) && !/allow/i.test(rip)) {
+    set("install-packages", "fail", rip.trim().replace(/\n/g, " | ").slice(0, 300));
+  } else {
+    set("install-packages", "warn", rip.trim().replace(/\n/g, " | ").slice(0, 300) || "לא אומת");
+  }
+
   // 4. accessibility: append, never overwrite; verify bound; retry with both name forms and a master toggle.
   set("a11y", "run");
   const acc = await shellSafe(session, A11Y_ENABLE_SCRIPT, 60000);
@@ -1221,6 +1347,7 @@ dumpsys package ${P} 2>/dev/null | grep -E 'WRITE_SECURE_SETTINGS: granted=' | h
   const bat = await shellSafe(
     session,
     `dumpsys deviceidle whitelist +${P} 2>&1 | head -2
+cmd deviceidle whitelist +${P} 2>&1 | head -2
 dumpsys deviceidle whitelist 2>/dev/null | grep -c ${P}`,
     15000,
   );
@@ -1250,3 +1377,90 @@ dumpsys deviceidle whitelist 2>/dev/null | grep -c ${P}`,
 
   return steps;
 }
+
+/**
+ * One-button flow: install Aurora Store + JDrive (session installer), then the
+ * post-install checklist. Progress for APK pushes is reported via [onProgress].
+ */
+export async function runInstallAndSetup(
+  session: CarSession,
+  files: { aurora: File; jdrive: File },
+  onStep: (steps: SetupStep[]) => void,
+  hooks?: {
+    onProgress?: (phase: "aurora" | "jdrive", sent: number, total: number) => void;
+    onStatus?: StatusFn;
+  },
+): Promise<SetupStep[]> {
+  const steps = freshFullSteps();
+  const by = (id: string) => steps.find((s) => s.id === id)!;
+  const set = (id: string, state: StepState, detail = "") => {
+    const s = by(id);
+    s.state = state;
+    s.detail = detail;
+    onStep(steps.map((x) => ({ ...x })));
+  };
+  onStep(steps.map((x) => ({ ...x })));
+
+  set("aurora", "run", "מתקינים את Aurora Store…");
+  try {
+    const result = await installApk(session, files.aurora, {
+      packageName: AURORA_PKG,
+      onStatus: hooks?.onStatus,
+      onProgress: (sent, total) => hooks?.onProgress?.("aurora", sent, total),
+    });
+    // Let Aurora itself install apps later (REQUEST_INSTALL_PACKAGES / unknown sources).
+    const rip = await shellSafe(
+      session,
+      `appops set ${AURORA_PKG} REQUEST_INSTALL_PACKAGES allow >/dev/null 2>&1 || cmd appops set ${AURORA_PKG} REQUEST_INSTALL_PACKAGES allow >/dev/null 2>&1
+pm path ${AURORA_PKG} 2>&1`,
+      15000,
+    );
+    const pathOk = /package:/.test(rip);
+    set(
+      "aurora",
+      pathOk || result.success ? "ok" : "warn",
+      pathOk ? "הותקן. ניתנה הרשאת התקנת אפליקציות." : (result.output.trim().slice(0, 200) || "הותקן"),
+    );
+  } catch (error) {
+    set("aurora", "fail", errorMessage(error).slice(0, 400));
+  }
+
+  set("jdrive-apk", "run", "מתקינים את JDrive…");
+  try {
+    const result = await installApk(session, files.jdrive, {
+      packageName: JDRIVE_PKG,
+      alsoUninstall: [JDRIVE_DEBUG_PKG],
+      onStatus: hooks?.onStatus,
+      onProgress: (sent, total) => hooks?.onProgress?.("jdrive", sent, total),
+    });
+    const path = await shellSafe(session, `pm path ${JDRIVE_PKG} 2>&1`, 15000);
+    const ok = /package:/.test(path) || result.success;
+    const unNote = /uninstall leftover|signature mismatch/i.test(`${result.output}`)
+      ? " הוסרה התקנה ישנה לפני ההתקנה."
+      : "";
+    set("jdrive-apk", ok ? "ok" : "fail", (ok ? "הותקן." : result.output.trim().slice(0, 300)) + unNote);
+    if (!ok) {
+      for (const s of steps) {
+        if (s.state === "pending") {
+          s.state = "fail";
+          s.detail = "דולג — JDrive לא הותקן";
+        }
+      }
+      onStep(steps.map((x) => ({ ...x })));
+      return steps;
+    }
+  } catch (error) {
+    set("jdrive-apk", "fail", errorMessage(error).slice(0, 400));
+    for (const s of steps) {
+      if (s.state === "pending") {
+        s.state = "fail";
+        s.detail = "דולג — JDrive לא הותקן";
+      }
+    }
+    onStep(steps.map((x) => ({ ...x })));
+    return steps;
+  }
+
+  return runPostInstall(session, onStep, steps);
+}
+

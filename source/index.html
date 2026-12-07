@@ -19,8 +19,8 @@
         <p class="eyebrow">JDrive</p>
         <h1>מתקין אפליקציות לרכב</h1>
         <p class="lede">
-          חיבור ב־USB ליחידת המולטימדיה והתקנת קובץ APK מקומי דרך ADB.
-          בלי נעילת זמן ובלי מערכת רישוי.
+          קישור אחד, כפתור אחד: חיבור ב־USB ליחידת המולטימדיה (כבל A-to-A),
+          והתקנה אוטומטית של Aurora Store ושל JDrive — בלי לבחור קבצים ובלי לגרור אותם.
         </p>
       </header>
 
@@ -53,21 +53,19 @@
       <section class="card" id="install-card">
         <div class="card-head">
           <span class="step">2</span>
-          <h2>התקנת JDrive</h2>
+          <h2>התקנת Aurora Store ו־JDrive</h2>
         </div>
         <p class="hint">
-          האתר כולל את JDrive <strong>0.3.2</strong>. לחצו על «התקנת JDrive» — אין צורך לבחור קובץ.
-          מיד אחרי ההתקנה האתר מגדיר הכול אוטומטית: הרשאות, שירות נגישות, פטור מחיסכון בסוללה והפעלה.
-          אפשר גם לבחור APK אחר מהמחשב אם תרצו.
+          האתר כולל את <strong>Aurora Store 4.8.5</strong> (מ־F-Droid) ואת <strong>JDrive 0.4.0</strong>.
+          אחרי החיבור לרכב לחצו על הכפתור למטה — אין צורך לבחור או לגרור קבצים.
+          המתקין מתקין את שתי האפליקציות דרך PackageInstaller, ואז מגדיר הכול אוטומטית:
+          הרשאות (כולל התקנה מחנות JDrive), שירות נגישות, פטור מחיסכון בסוללה והפעלת JDrive.
         </p>
-        <label class="file-pick">
-          <input id="apk-input" type="file" accept=".apk,application/vnd.android.package-archive" />
-          <span id="file-label" class="file-label">טוענים את JDrive הכלול באתר…</span>
-        </label>
+        <p id="file-label" class="file-label">טוענים את האפליקציות הכלולות באתר…</p>
         <p id="file-meta" class="muted"></p>
         <div class="actions">
           <button type="button" id="install-btn" class="btn btn-primary" disabled>
-            התקנת JDrive
+            התקנת Aurora Store ו־JDrive
           </button>
         </div>
         <div id="progress-wrap" class="progress-wrap" hidden>
@@ -78,6 +76,19 @@
         </div>
         <p id="install-status" class="status" role="status"></p>
         <pre id="install-output" class="output" hidden></pre>
+        <details class="advanced">
+          <summary>התקנת APK אחר (מתקדם)</summary>
+          <p class="hint">רק אם צריך להתקין קובץ אחר מהמחשב, לא לשימוש רגיל.</p>
+          <label class="file-pick">
+            <input id="apk-input" type="file" accept=".apk,application/vnd.android.package-archive" />
+            <span id="custom-file-label" class="file-label">בחירת קובץ APK…</span>
+          </label>
+          <div class="actions">
+            <button type="button" id="custom-install-btn" class="btn btn-ghost" disabled>
+              התקנת הקובץ שנבחר
+            </button>
+          </div>
+        </details>
       </section>
 
 
@@ -87,9 +98,9 @@
           <h2>הגדרה אוטומטית ברכב</h2>
         </div>
         <p class="hint">
-          רצה לבד אחרי ההתקנה. אפשר להריץ שוב בכל רגע, בלי להתקין מחדש:
-          מעניקה הרשאות (כולל <code>WRITE_SECURE_SETTINGS</code>), מפעילה את שירות הנגישות של JDrive
-          <strong>בלי לדרוס</strong> שירותים קיימים, פוטרת מחיסכון בסוללה ומפעילה את האפליקציה.
+          רשימת ההתקדמות למטה מתעדכנת בזמן אמת אחרי הלחיצה על כפתור ההתקנה: התקנת Aurora,
+          התקנת JDrive, ואז כל שלבי ההגדרה. לכל שלב יש סימון הצלחה או כישלון.
+          אפשר להריץ שוב רק את ההגדרה, בלי להתקין מחדש, עם הכפתור כאן.
         </p>
         <div class="actions">
           <button type="button" id="setup-btn" class="btn btn-primary" disabled>
@@ -101,7 +112,9 @@
         <p id="setup-status" class="status" role="status"></p>
       </section>
 
-      <section class="card" id="probe-card">
+      <p class="tools-heading">כלים נוספים — לא נדרשים להתקנה</p>
+
+      <section class="card card-tools" id="probe-card">
         <div class="card-head">
           <span class="step">4</span>
           <h2>בדיקת מצלמה (Probe)</h2>
@@ -130,7 +143,7 @@
         <pre id="probe-output" class="output output-tall" hidden></pre>
       </section>
 
-      <section class="card" id="rec-card">
+      <section class="card card-tools" id="rec-card">
         <div class="card-head">
           <span class="step">6</span>
           <h2>הקלט אפליקציה</h2>
@@ -177,7 +190,7 @@
         </div>
       </section>
 
-      <section class="card" id="dump-card">
+      <section class="card card-tools" id="dump-card">
         <div class="card-head">
           <span class="step">7</span>
           <h2>דאמפ מצלמות</h2>
@@ -206,11 +219,12 @@
           <li>חברו כבל USB A-to-A בין המחשב ליציאת ה־USB של המולטימדיה.</li>
           <li>סגרו תוכניות שתופסות את ה־ADB במחשב, כולל Android Studio, וכך גם <code>adb kill-server</code> אם רץ שרת ADB מקומי.</li>
           <li>לחצו «חיבור לרכב», בחרו את המכשיר בחלון של הדפדפן, ואשרו במסך הרכב את דיאלוג ההרשאה של ADB (מומלץ לסמן Always allow).</li>
+          <li>לחצו «התקנת Aurora Store ו־JDrive» והמתינו עד שכל השלבים ברשימה יסומנו.</li>
         </ol>
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v12 · JDrive 0.3.2 · הקלטת אפליקציה · הגדרה אוטומטית · בדיקת מצלמה</p>
+        <p>JDrive Installer · v13 · JDrive 0.4.0 · Aurora Store 4.8.5 · הגדרה אוטומטית</p>
       </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>

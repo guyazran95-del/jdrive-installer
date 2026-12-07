@@ -5,8 +5,10 @@ import {
   installApk,
   runHabProtocolProbe,
   runPostInstall,
+  runInstallAndSetup,
   restoreJConfig,
   freshSetupSteps,
+  freshFullSteps,
   type CarSession,
   type ProbeControl,
   type SetupStep,
@@ -24,6 +26,8 @@ const apkInput = document.querySelector("#apk-input") as HTMLInputElement;
 const fileLabel = document.querySelector("#file-label") as HTMLSpanElement;
 const fileMeta = document.querySelector("#file-meta") as HTMLParagraphElement;
 const installBtn = document.querySelector("#install-btn") as HTMLButtonElement;
+const customInstallBtn = document.querySelector("#custom-install-btn") as HTMLButtonElement;
+const customFileLabel = document.querySelector("#custom-file-label") as HTMLSpanElement;
 const progressWrap = document.querySelector("#progress-wrap") as HTMLDivElement;
 const progressFill = document.querySelector("#progress-fill") as HTMLDivElement;
 const progressText = document.querySelector("#progress-text") as HTMLParagraphElement;
@@ -77,10 +81,13 @@ let dumping = false;
 let lastDumpText = "";
 let lastProbeText = "";
 let probing = false;
-const BUNDLED_APK_URL = "JDrive-0.3.2.apk?v=11";
-const BUNDLED_APK_NAME = "JDrive-0.3.2.apk";
-const BUNDLED_APK_LABEL = "JDrive 0.3.2";
-let bundledFile: File | undefined;
+const BUNDLED_JDRIVE_URL = "JDrive-0.4.0.apk?v=13";
+const BUNDLED_JDRIVE_NAME = "JDrive-0.4.0.apk";
+const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=13";
+const BUNDLED_AURORA_NAME = "Aurora-Store-4.8.5.apk";
+const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.4.0";
+let bundledJdrive: File | undefined;
+let bundledAurora: File | undefined;
 
 const hebrew: Record<string, string> = {
   "insecure-context":
@@ -135,9 +142,10 @@ function showOutput(text: string | undefined) {
 
 function setInstallEnabled() {
   const busy = installing || connecting || dumping || probing || settingUp || recording;
-  const apk = selectedFile || bundledFile;
-  const ready = Boolean(session) && Boolean(apk) && !busy;
+  const bundledReady = Boolean(bundledJdrive) && Boolean(bundledAurora);
+  const ready = Boolean(session) && bundledReady && !busy;
   installBtn.disabled = !ready;
+  customInstallBtn.disabled = !(session && selectedFile && !busy);
   installCard.classList.toggle("is-disabled", !session);
   apkInput.disabled = !session || busy;
   dumpBtn.disabled = !session || busy;
@@ -186,21 +194,29 @@ function showProbeOutput(text: string | undefined) {
   probeOutput.scrollTop = 0;
 }
 
-async function loadBundledApk(): Promise<void> {
-  const url = new URL(BUNDLED_APK_URL, document.baseURI).href;
-  const res = await fetch(url);
+async function loadBundledFile(urlPath: string, name: string): Promise<File> {
+  const url = new URL(urlPath, document.baseURI).href;
+  const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) {
-    fileLabel.textContent = "לא נמצא APK כלול — בחרו קובץ מהמחשב";
-    fileMeta.textContent = "";
-    return;
+    throw new Error(`${name}: HTTP ${res.status}`);
   }
   const blob = await res.blob();
-  bundledFile = new File([blob], BUNDLED_APK_NAME, {
-    type: "application/vnd.android.package-archive",
-  });
-  if (!selectedFile) {
-    fileLabel.textContent = BUNDLED_APK_LABEL;
-    fileMeta.textContent = `${formatBytes(bundledFile.size)} · הכלול באתר (v11)`;
+  return new File([blob], name, { type: "application/vnd.android.package-archive" });
+}
+
+async function loadBundledApk(): Promise<void> {
+  try {
+    const [aurora, jdrive] = await Promise.all([
+      loadBundledFile(BUNDLED_AURORA_URL, BUNDLED_AURORA_NAME),
+      loadBundledFile(BUNDLED_JDRIVE_URL, BUNDLED_JDRIVE_NAME),
+    ]);
+    bundledAurora = aurora;
+    bundledJdrive = jdrive;
+    fileLabel.textContent = BUNDLED_LABEL;
+    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v13)`;
+  } catch (error) {
+    fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
+    fileMeta.textContent = errorMessage(error);
   }
   setInstallEnabled();
 }
@@ -270,6 +286,16 @@ function watchDisconnect(current: CarSession) {
 
 
 function mapInstallStatus(message: string): string {
+  if (message.startsWith("Uninstalling leftover package")) {
+    const pkg = message.replace(/^Uninstalling leftover package\s+/, "").replace(/…$/, "");
+    return `מסירים התקנה ישנה שנשארה (${pkg})…`;
+  }
+  if (message.includes("has a different signature")) {
+    return "נמצאה התקנה קיימת עם חתימה אחרת. מסירים אותה ומתקינים מחדש…";
+  }
+  if (message.startsWith("Uninstall of ") && message.includes("did not complete")) {
+    return "הסרת ההתקנה הישנה לא הושלמה. פרטים למטה.";
+  }
   if (message.startsWith("Pushing the APK")) {
     return "דוחפים את ה־APK אל /data/local/tmp…";
   }
@@ -388,18 +414,86 @@ apkInput.addEventListener("change", () => {
   showOutput(undefined);
   setStatus(installStatus, "", "");
   if (!file) {
-    fileLabel.textContent = "בחירת קובץ APK…";
-    fileMeta.textContent = "";
+    customFileLabel.textContent = "בחירת קובץ APK…";
   } else {
-    fileLabel.textContent = file.name;
-    fileMeta.textContent = `${formatBytes(file.size)} · ${file.type || "application/vnd.android.package-archive"}`;
+    customFileLabel.textContent = `${file.name} · ${formatBytes(file.size)}`;
   }
   setInstallEnabled();
 });
 
+function reportPushProgress(phase: "aurora" | "jdrive", sent: number, total: number) {
+  const label = phase === "aurora" ? "Aurora Store" : "JDrive";
+  const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
+  progressFill.style.width = `${pct}%`;
+  progressText.textContent = `${label}: הועלו ${formatBytes(sent)} מתוך ${formatBytes(total)} (${pct}%)`;
+}
+
 installBtn.addEventListener("click", () => {
   void (async () => {
-    const apkFile = selectedFile || bundledFile;
+    if (!session || !bundledAurora || !bundledJdrive || installing) return;
+    installing = true;
+    setInstallEnabled();
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = true;
+    resetProgress();
+    progressWrap.hidden = false;
+    showOutput(undefined);
+    setupSummary.hidden = true;
+    renderSetup(freshFullSteps());
+    setupList.hidden = false;
+    scrollToSetup();
+    setStatus(installStatus, "מתקינים את Aurora Store ואת JDrive, ואז מגדירים הכול אוטומטית…", "warn");
+    try {
+      const steps = await runInstallAndSetup(
+        session,
+        { aurora: bundledAurora, jdrive: bundledJdrive },
+        renderSetup,
+        {
+          onStatus(message) {
+            setStatus(installStatus, mapInstallStatus(message), "warn");
+          },
+          onProgress: reportPushProgress,
+        },
+      );
+      const failed = steps.filter((s) => s.state === "fail").length;
+      const warned = steps.filter((s) => s.state === "warn").length;
+      const auroraOk = steps.find((s) => s.id === "aurora")?.state === "ok";
+      const jdriveOk = steps.find((s) => s.id === "jdrive-apk")?.state === "ok";
+      setupSummary.hidden = false;
+      setupSummary.className = `setup-summary ${failed ? "setup-summary-fail" : warned ? "setup-summary-warn" : "setup-summary-ok"}`;
+      if (failed === 0 && warned === 0) {
+        setupSummary.textContent = "✓ Aurora Store ו־JDrive הותקנו, וההגדרה הושלמה. אפשר להשתמש ברכב.";
+        setStatus(installStatus, "ההתקנה וההגדרה הושלמו בהצלחה.", "ok");
+      } else if (failed === 0) {
+        setupSummary.textContent = "! ההתקנה הושלמה עם הערות. בדקו את הרשימה למטה.";
+        setStatus(installStatus, "ההתקנה הושלמה עם הערות. ראו את הרשימה למטה.", "warn");
+      } else {
+        setupSummary.textContent = `✗ ${failed} שלבים נכשלו. צלמו את הרשימה ושלחו.`;
+        setStatus(
+          installStatus,
+          auroraOk && !jdriveOk
+            ? "Aurora הותקן, אבל התקנת JDrive נכשלה. ראו את הרשימה למטה."
+            : "חלק מהשלבים נכשלו. ראו את הרשימה למטה.",
+          "err",
+        );
+      }
+      scrollToSetup();
+    } catch (error) {
+      const { text, detail } = friendlyError(error);
+      setStatus(installStatus, text, "err");
+      showOutput(detail ?? (error instanceof InstallerError ? error.message : errorMessage(error)));
+    } finally {
+      installing = false;
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = false;
+      setInstallEnabled();
+    }
+  })();
+});
+
+customInstallBtn.addEventListener("click", () => {
+  void (async () => {
+    const apkFile = selectedFile;
     if (!session || !apkFile || installing) return;
     installing = true;
     setInstallEnabled();
@@ -408,16 +502,11 @@ installBtn.addEventListener("click", () => {
     resetProgress();
     progressWrap.hidden = false;
     showOutput(undefined);
-    setStatus(
-      installStatus,
-      `מתקינים את ${apkFile.name === BUNDLED_APK_NAME ? BUNDLED_APK_LABEL : apkFile.name}…`,
-      "warn",
-    );
+    setStatus(installStatus, `מתקינים את ${apkFile.name}…`, "warn");
     try {
       const result = await installApk(session, apkFile, {
         onStatus(message) {
-          const he = mapInstallStatus(message);
-          setStatus(installStatus, he, "warn");
+          setStatus(installStatus, mapInstallStatus(message), "warn");
         },
         onProgress(sent, total) {
           const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
@@ -425,9 +514,9 @@ installBtn.addEventListener("click", () => {
           progressText.textContent = `הועלו ${formatBytes(sent)} מתוך ${formatBytes(total)} (${pct}%)`;
         },
       });
-      setStatus(installStatus, "ההתקנה הצליחה. ממשיכים להגדרה אוטומטית…", "ok");
+      setStatus(installStatus, "ההתקנה הצליחה.", "ok");
       showOutput(result.output);
-      if (apkFile === bundledFile || /jdrive/i.test(apkFile.name)) {
+      if (/jdrive/i.test(apkFile.name)) {
         installing = false;
         await doSetup();
         setStatus(installStatus, "ההתקנה הסתיימה. ראו את תוצאות ההגדרה האוטומטית למטה.", "ok");
