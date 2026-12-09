@@ -11,8 +11,8 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-CQ-18Wgv.js"></script>
-    <link rel="stylesheet" crossorigin href="./assets/index-CpfcJaMu.css">
+    <script type="module" crossorigin src="./assets/index-CqWkJjUH.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/index-BTpSq7u_.css">
   </head>
   <body>
     <div class="page">
@@ -144,6 +144,36 @@
         <pre id="probe-output" class="output output-tall" hidden></pre>
       </section>
 
+      <section class="card card-tools" id="shell-card">
+        <div class="card-head">
+          <span class="step">5</span>
+          <h2>הדבק פקודה והרץ</h2>
+        </div>
+        <p class="hint">
+          אחרי שהרכב מחובר, הדביקו כאן פקודת shell מלאה ולחצו «הרץ».
+          הפקודה רצה מיד על הרכב, באותו חיבור WebUSB שכבר משמש את ה־Probe.
+          אם ההדבקה מתחילה ב־<code dir="ltr">adb shell</code>, הקידומת מוסרת.
+          Enter מריץ, Shift+Enter מוסיף שורה. לדוגמה, שחרור מצלמות של JConfig:
+        </p>
+        <p class="shell-example" dir="ltr"><code>am broadcast -a com.frodrigues.jconfig.RELEASE_CAMERAS -n com.frodrigues.jconfig/.services.CameraReleaseReceiver</code></p>
+        <label class="muted shell-label" for="shell-cmd">פקודת shell</label>
+        <textarea
+          id="shell-cmd"
+          class="shell-input"
+          dir="ltr"
+          rows="3"
+          spellcheck="false"
+          autocomplete="off"
+          disabled
+          placeholder="am broadcast -a com.frodrigues.jconfig.RELEASE_CAMERAS -n com.frodrigues.jconfig/.services.CameraReleaseReceiver"
+        ></textarea>
+        <div class="actions">
+          <button type="button" id="shell-run-btn" class="btn btn-primary" disabled>הרץ</button>
+        </div>
+        <p id="shell-status" class="status" role="status"></p>
+        <pre id="shell-output" class="output" hidden></pre>
+      </section>
+
       <section class="card card-tools" id="rec-card">
         <div class="card-head">
           <span class="step">6</span>
@@ -225,7 +255,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v13 · JDrive 0.4.0 · Aurora Store 4.8.5 · הגדרה אוטומטית</p>
+        <p>JDrive Installer · v14 · JDrive 0.4.0 · Aurora Store 4.8.5 · הדבק פקודה והרץ</p>
       </footer>
     </div>
   </body>

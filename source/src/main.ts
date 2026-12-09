@@ -9,6 +9,8 @@ import {
   restoreJConfig,
   freshSetupSteps,
   freshFullSteps,
+  normalizePastedShell,
+  runPastedShell,
   type CarSession,
   type ProbeControl,
   type SetupStep,
@@ -44,6 +46,10 @@ const probeStatus = document.querySelector("#probe-status") as HTMLParagraphElem
 const probeOutput = document.querySelector("#probe-output") as HTMLPreElement;
 const probeStopBtn = document.querySelector("#probe-stop-btn") as HTMLButtonElement;
 const jconfigRestoreBtn = document.querySelector("#jconfig-restore-btn") as HTMLButtonElement;
+const shellCmd = document.querySelector("#shell-cmd") as HTMLTextAreaElement;
+const shellRunBtn = document.querySelector("#shell-run-btn") as HTMLButtonElement;
+const shellStatus = document.querySelector("#shell-status") as HTMLParagraphElement;
+const shellOutput = document.querySelector("#shell-output") as HTMLPreElement;
 const setupCard = document.querySelector("#setup-card") as HTMLElement;
 const setupSummary = document.querySelector("#setup-summary") as HTMLDivElement;
 const setupBtn = document.querySelector("#setup-btn") as HTMLButtonElement;
@@ -81,6 +87,7 @@ let dumping = false;
 let lastDumpText = "";
 let lastProbeText = "";
 let probing = false;
+let shellRunning = false;
 const BUNDLED_JDRIVE_URL = "JDrive-0.4.0.apk?v=13";
 const BUNDLED_JDRIVE_NAME = "JDrive-0.4.0.apk";
 const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=13";
@@ -141,7 +148,7 @@ function showOutput(text: string | undefined) {
 }
 
 function setInstallEnabled() {
-  const busy = installing || connecting || dumping || probing || settingUp || recording;
+  const busy = installing || connecting || dumping || probing || settingUp || recording || shellRunning;
   const bundledReady = Boolean(bundledJdrive) && Boolean(bundledAurora);
   const ready = Boolean(session) && bundledReady && !busy;
   installBtn.disabled = !ready;
@@ -157,6 +164,8 @@ function setInstallEnabled() {
   if (session && !busy && !appsLoading && appsLoadedFor !== session) void loadApps();
   if (!session) { appsLoadedFor = undefined; }
   jconfigRestoreBtn.disabled = !session || busy;
+  shellCmd.disabled = !session || busy;
+  shellRunBtn.disabled = !session || busy || !normalizePastedShell(shellCmd.value);
 }
 
 function showDumpOutput(text: string | undefined) {
@@ -213,7 +222,7 @@ async function loadBundledApk(): Promise<void> {
     bundledAurora = aurora;
     bundledJdrive = jdrive;
     fileLabel.textContent = BUNDLED_LABEL;
-    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v13)`;
+    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v14)`;
   } catch (error) {
     fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
     fileMeta.textContent = errorMessage(error);
@@ -580,7 +589,7 @@ dumpDownloadBtn.addEventListener("click", () => {
 
 probeBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || dumping || installing || connecting || probing || settingUp) return;
+    if (!session || dumping || installing || connecting || probing || settingUp || shellRunning) return;
     probing = true;
     probeControl = { stopRequested: false };
     lastProbeText = "";
@@ -645,10 +654,79 @@ probeStopBtn.addEventListener("click", () => {
 
 jconfigRestoreBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || probing) return;
+    if (!session || probing || shellRunning) return;
     const out = await restoreJConfig(session);
     setStatus(probeStatus, `JConfig: ${out.trim().replace(/\n/g, " · ")}`, "ok");
   })();
+});
+
+function showShellOutput(text: string) {
+  shellOutput.hidden = false;
+  shellOutput.textContent = text;
+  shellOutput.scrollTop = shellOutput.scrollHeight;
+}
+
+async function runShellCommand() {
+  if (!session || shellRunning) return;
+  if (installing || connecting || dumping || probing || settingUp || recording) return;
+  const cmd = normalizePastedShell(shellCmd.value);
+  if (!cmd) {
+    setStatus(shellStatus, "הדביקו פקודת shell. קידומת adb shell, אם יש, מוסרת.", "warn");
+    return;
+  }
+  if (cmd.length > 12000) {
+    setStatus(shellStatus, "הפקודה ארוכה מדי.", "err");
+    return;
+  }
+  shellRunning = true;
+  setInstallEnabled();
+  connectBtn.disabled = true;
+  disconnectBtn.disabled = true;
+  shellRunBtn.textContent = "רץ…";
+  setStatus(shellStatus, "מריצים את הפקודה על הרכב…", "warn");
+  shellOutput.hidden = true;
+  shellOutput.textContent = "";
+  try {
+    const result = await runPastedShell(session, shellCmd.value);
+    const shown = result.output.trim() ? result.output : "(אין פלט)";
+    showShellOutput(shown.length > 100000 ? `${shown.slice(0, 100000)}\n… [הפלט נחתך]` : shown);
+    if (result.timedOut) {
+      setStatus(shellStatus, "הפקודה לא הסתיימה תוך 60 שניות. הפלט שנאסף מופיע למטה.", "warn");
+    } else if (result.exitCode === 0) {
+      setStatus(shellStatus, "הפקודה הסתיימה.", "ok");
+    } else if (result.exitCode !== null) {
+      setStatus(shellStatus, `הפקודה הסתיימה עם קוד יציאה ${result.exitCode}.`, "warn");
+    } else {
+      setStatus(shellStatus, "הפקודה רצה. הפלט למטה.", "warn");
+    }
+  } catch (error) {
+    const { text, detail } = friendlyError(error);
+    setStatus(shellStatus, text, "err");
+    showShellOutput(detail ?? text);
+  } finally {
+    shellRunning = false;
+    shellRunBtn.textContent = "הרץ";
+    connectBtn.disabled = false;
+    disconnectBtn.disabled = false;
+    setInstallEnabled();
+  }
+}
+
+shellCmd.addEventListener("input", () => {
+  setInstallEnabled();
+});
+
+shellCmd.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter") return;
+  if (event.shiftKey) return;
+  const oneLine = !shellCmd.value.includes("\n");
+  if (!oneLine && !event.ctrlKey && !event.metaKey) return;
+  event.preventDefault();
+  void runShellCommand();
+});
+
+shellRunBtn.addEventListener("click", () => {
+  void runShellCommand();
 });
 
 function renderSetup(steps: SetupStep[]) {

@@ -920,6 +920,57 @@ export async function shellSafe(session: CarSession, script: string, ms = 20000)
   }
 }
 
+const SHELL_EXIT_MARK = "__JDRIVE_SHELL_EXIT__=";
+
+/**
+ * Turn a pasted line into the script body Probe already runs.
+ * Accepts a raw shell command, or the same command with an `adb shell` prefix.
+ */
+export function normalizePastedShell(raw: string): string {
+  let cmd = raw.replace(/\u0000/g, "").replace(/\r\n/g, "\n").trim();
+  if (cmd.startsWith("$ ")) cmd = cmd.slice(2).trim();
+  const prefixed = cmd.match(/^adb(?:\s+-s\s+\S+)?\s+shell(?:\s+|$)([\s\S]*)$/i);
+  if (prefixed) cmd = prefixed[1].trim();
+  return cmd;
+}
+
+/** Script passed to shellSafe: same `sh -c` / exec: path, with stderr merged into that stream. */
+export function pastedShellScript(raw: string): string {
+  const cmd = normalizePastedShell(raw);
+  if (!cmd) throw new Error("empty shell command");
+  return `exec 2>&1\n${cmd}\n__ec=$?\necho ${SHELL_EXIT_MARK}$__ec\n`;
+}
+
+export interface PastedShellResult {
+  output: string;
+  exitCode: number | null;
+  timedOut: boolean;
+}
+
+/**
+ * Run one pasted shell command on the open car session.
+ * Uses shellSafe (noneProtocol exec: + shArgs), the same path as Probe — not a second ADB client.
+ */
+export async function runPastedShell(
+  session: CarSession,
+  raw: string,
+  ms = 60000,
+): Promise<PastedShellResult> {
+  const text = await shellSafe(session, pastedShellScript(raw), ms);
+  const markAt = text.lastIndexOf(SHELL_EXIT_MARK);
+  if (markAt < 0) {
+    return {
+      output: text.trim(),
+      exitCode: null,
+      timedOut: text.startsWith("[timeout"),
+    };
+  }
+  const output = text.slice(0, markAt).replace(/\n+$/, "");
+  const exitRaw = text.slice(markAt + SHELL_EXIT_MARK.length).trim().split(/\s+/)[0] ?? "";
+  const exitCode = /^-?\d+$/.test(exitRaw) ? Number(exitRaw) : null;
+  return { output, exitCode, timedOut: false };
+}
+
 async function pushBytes(
   session: CarSession,
   remotePath: string,
