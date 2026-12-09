@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyMmidSection, liveStatusLine, summarizeProbe } from "./hab-report.ts";
+import { classifyMmidSection, liveHebrewSummary, liveStatusLine, summarizeProbe } from "./hab-report.ts";
 
 const stuckAfterOpen = `
 --- MMID 201 (index 0) ---
@@ -89,4 +89,37 @@ test("live status reports payloads and a missing camera process", () => {
   assert.equal(hit.kind, "ok");
   assert.match(hit.text, /יש ממצא/);
   assert.match(hit.text, /2 הודעות/);
+});
+
+test("v16 control reply and import show up in the Hebrew summary", () => {
+  const log = [
+    "camera_pid=5950",
+    "LIVE_CTRL mmid=201 bytes=32 size=0x18 type=0x3 field2=0x173cea24 field3=0x173e field4=0x407 field5=0x407",
+    "LIVE_IMPORT mmid=201 id=0x173cea24 name=field2 result=ok errno=0 size=0x407000 index=1 kva=0x0 frames=2 header_nonzero=16 geometry=1280x960-stride2560",
+    "LIVE_RESULT mmid=201 open=ok vcid=0xc900011 export=ok exportid=25 payloads=1 header_changed=0 start_hit=u32-cmd-1 recv_blocked=1 followups=export-id-le,cmd1-exportid-size,cmd1-geometry reopened=1",
+  ].join("\n");
+  const status = liveStatusLine(log);
+  assert.equal(status.kind, "ok");
+  assert.match(status.text, /ייבוא החזיר נתונים/);
+  assert.match(status.text, /field2=0x173cea24/);
+  const summary = liveHebrewSummary(log);
+  assert.match(summary, /הודעת בקרה MMID 201/);
+  assert.match(summary, /field2=0x173cea24/);
+  assert.match(summary, /field3=0x173e/);
+  assert.match(summary, /ייבוא הצליח/);
+  assert.match(summary, /1280×960/);
+  assert.match(summary, /נפתח מחדש/);
+  assert.match(summary, /export-id-le, cmd1-exportid-size, cmd1-geometry/);
+  assert.match(summary, /JConfig לא נעצר/);
+});
+
+test("a failed import is still a control-reply finding", () => {
+  const log = [
+    "camera_pid=5950",
+    "LIVE_CTRL mmid=201 bytes=32 size=0x18 type=0x3 field2=0x173cea24 field3=0x173e field4=0x407 field5=0x407",
+    "LIVE_IMPORT mmid=201 id=0x173cea24 name=field2 result=fail errno=22 size=0x0 index=0 kva=0x0 frames=0 header_nonzero=0 geometry=none",
+    "LIVE_RESULT mmid=201 open=ok vcid=0xc900011 export=ok exportid=25 payloads=1 header_changed=0 start_hit=u32-cmd-1 recv_blocked=1 followups=none reopened=0",
+  ].join("\n");
+  assert.match(liveStatusLine(log).text, /התקבלה הודעת בקרה/);
+  assert.match(liveHebrewSummary(log), /ייבוא נכשל/);
 });

@@ -236,7 +236,7 @@ async function loadBundledApk(): Promise<void> {
     bundledAurora = aurora;
     bundledJdrive = jdrive;
     fileLabel.textContent = BUNDLED_LABEL;
-    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v15)`;
+    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v16)`;
   } catch (error) {
     fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
     fileMeta.textContent = errorMessage(error);
@@ -682,10 +682,10 @@ function liveZipFrom(report: string, binaryLog: string, context: string, logcat:
   const readme = [
     "JDrive לכידת סשן חי",
     "report.txt — הדוח המלא, כולל הסיכום בעברית.",
-    "hab-live.txt — פלט כלי ה־HAB (פתיחת ערוץ, ייצוא, RECV, הודעות התחלה).",
+    "hab-live.txt — פלט כלי ה־HAB (פתיחת ערוץ, ייצוא, הודעת בקרה, ייבוא, הודעות המשך).",
     "context.txt — מה שה־shell הצליח לקרוא (uid, /dev/hab, תהליך, dumpsys).",
     "logcat.txt — logcat מסונן לזמן הלכידה.",
-    "JConfig לא נעצר. ההודעות המועמדות נשלחו לכל היותר פעם אחת לכל ערוץ.",
+    "JConfig לא נעצר. אחרי הודעת ההתחלה מפענחים תשובה, מנסים ייבוא, וממשיכים להודעות ההמשך פעם אחת לכל ערוץ.",
     "",
   ].join("\n");
   return makeZip([

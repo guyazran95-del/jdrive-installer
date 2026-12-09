@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-DniyGWT6.js"></script>
+    <script type="module" crossorigin src="./assets/index-BVcLNDp5.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BTpSq7u_.css">
   </head>
   <body>
@@ -152,11 +152,14 @@
         </div>
         <p class="hint">
           לחיצה אחת, בזמן שמצלמות JConfig <strong>כבר מוצגות על המסך</strong>.
-          הפעולה לא עוצרת את JConfig.
-          נפתח ערוץ נוסף על MMID 201 ו־202, מייצאים חלון זיכרון, ומאזינים לפריימים.
-          אם לא מגיע פריים, נשלחות עד ארבע הודעות התחלה מועמדות — פעם אחת כל אחת, עם לוג מלא, בלי לולאה.
-          בנוסף נאסף מה שה־shell יכול לקרוא: תהליך המצלמה, <span dir="ltr">/dev/hab</span>,
-          <span dir="ltr">dumpsys media.camera</span>, ו־logcat מסונן.
+          הפעולה לא עוצרת את JConfig ולא שולחת RELEASE_CAMERAS.
+          נפתח ערוץ נוסף על MMID 201 ו־202, מייצאים חלון זיכרון, ומאזינים.
+          אם אין זרם, נשלחת הודעת התחלה. תשובה שמגיעה מפוענחת כהודעת בקרה,
+          ומזהה הייצוא שבתוכה נשלח ל־IMPORT, ואז נקראים כותרת ודוגמת פריימים מהזיכרון שיובא.
+          מיד אחר כך נשלחות הודעות ההמשך (מזהה הייצוא שלנו, ואז הגאומטריה) —
+          על אותו ערוץ אם הוא עדיין פתוח, או על ערוץ שנפתח מחדש אם הקודם נסגר.
+          כל הודעה נשלחת פעם אחת. בנוסף נאסף מה שה־shell יכול לקרוא: תהליך המצלמה,
+          <span dir="ltr">/dev/hab</span>, <span dir="ltr">dumpsys media.camera</span>, ו־logcat מסונן.
           השאירו את המצלמות על המסך עד שהסטטוס אומר שהלכידה הסתיימה (כדקה עד שתיים).
           בסיום מורידים את הדוח ושולחים אותו.
         </p>
@@ -289,7 +292,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v15 · JDrive 0.4.0 · Aurora Store 4.8.5 · לכידת סשן חי</p>
+        <p>JDrive Installer · v16 · JDrive 0.4.0 · Aurora Store 4.8.5 · לכידת סשן חי</p>
       </footer>
     </div>
   </body>
