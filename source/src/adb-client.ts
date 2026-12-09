@@ -991,7 +991,7 @@ async function pushBytes(
 }
 
 async function loadSiteBinary(name: string): Promise<Uint8Array> {
-  const url = new URL(`${name}?v=15`, document.baseURI).href;
+  const url = new URL(`${name}?v=16`, document.baseURI).href;
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${name}: HTTP ${res.status}`);
@@ -1051,7 +1051,7 @@ export async function runHabProtocolProbe(
 ): Promise<string> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB protocol probe (WebUSB installer v15)",
+    "JDrive HAB protocol probe (WebUSB installer v16)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -1238,9 +1238,10 @@ export interface LiveCaptureResult {
 /**
  * One-click live HAB capture. Does not stop JConfig.
  * Pushes hab-live, which opens a second vchan on MMID 201 and 202, exports an
- * anonymous window, logs RECVs, then (because this action passes --try-start)
- * sends at most four hypothesis messages per MMID. Shell context and a filtered
- * logcat are appended. The operator downloads one report.
+ * anonymous window, and listens. With --try-start it sends u32 1, parses a
+ * control reply, tries IMPORT, then sends the follow-up hypotheses once each
+ * on the same vchan or on one fresh VC_OPEN if that vchan died.
+ * Shell context and a filtered logcat are appended. The operator downloads one report.
  */
 export async function runHabLiveCapture(
   session: CarSession,
@@ -1252,7 +1253,7 @@ export async function runHabLiveCapture(
 ): Promise<LiveCaptureResult> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB live capture (WebUSB installer v15)",
+    "JDrive HAB live capture (WebUSB installer v16)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -1261,7 +1262,7 @@ export async function runHabLiveCapture(
     `product: ${session.info.product || ""}`,
     `build: ${session.info.buildId || ""}`,
     "note: JConfig was NOT stopped and RELEASE_CAMERAS was NOT sent.",
-    "note: --try-start is on for this action. At most four hypothesis SENDs per MMID, once each, and only after a quiet listen.",
+    "note: --try-start is on. After SEND u32 1, a control reply is parsed and IMPORT is attempted before follow-up SENDs. A reply does not close the vchan. If the vchan dies, follow-ups run on one fresh VC_OPEN.",
     "",
   ];
   let binaryLog = "";
@@ -1377,14 +1378,19 @@ echo "logcat_bytes=$(wc -c < '${q(HAB_LIVE_LOG)}' 2>/dev/null || echo 0)"`,
           `chmod 755 '${q(HAB_LIVE_REMOTE)}' 2>&1
 rm -f '${q(HAB_LIVE_OUT)}' '${q(HAB_LIVE_RUN)}'
 for p in $(pidof jdhlive 2>/dev/null); do kill -9 $p 2>/dev/null; done
+CP=$(pidof ${JC}:camera 2>/dev/null | awk '{print $1}')
+echo "camera_pid_arg=\${CP:-none}"
+ARGS="--try-start"
+if [ -n "$CP" ]; then ARGS="--try-start --camera-pid=$CP"; fi
 T=""
 if timeout -s KILL 5 true 2>/dev/null; then T="timeout -s KILL 120"; fi
 echo "timeout wrapper: [$T]"
-( $T '${q(HAB_LIVE_REMOTE)}' --try-start > '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
+echo "args: $ARGS"
+( $T '${q(HAB_LIVE_REMOTE)}' $ARGS > '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
 sleep 1
-if ! pidof jdhlive >/dev/null 2>&1 && ! grep -q "HAB live capture v15" '${q(HAB_LIVE_RUN)}' 2>/dev/null; then
+if ! pidof jdhlive >/dev/null 2>&1 && ! grep -q "HAB live capture v16" '${q(HAB_LIVE_RUN)}' 2>/dev/null; then
   echo "direct exec did not start (run file: $(head -c 300 '${q(HAB_LIVE_RUN)}' 2>/dev/null)); trying linker64"
-  ( $T /system/bin/linker64 '${q(HAB_LIVE_REMOTE)}' --try-start >> '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
+  ( $T /system/bin/linker64 '${q(HAB_LIVE_REMOTE)}' $ARGS >> '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
   sleep 1
 fi
 echo "alive=$(pidof jdhlive >/dev/null 2>&1 && echo yes || echo no)"

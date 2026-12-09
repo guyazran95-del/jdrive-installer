@@ -8,8 +8,12 @@
  *   zig cc -target aarch64-linux-musl -static -fPIE -O2 -s -o hab-live hab-live.c
  *
  * Plain run: passive listen only.
- * --try-start: after a quiet listen, send up to four hypothesis messages,
- * once each, and log the RECV that follows. No retry loop.
+ * --try-start: after a quiet listen, SEND u32 1 once. If that RECV returns
+ * a control message, parse it and try IMPORT before any further RECV, then
+ * SEND the follow-ups v15 skipped after the first hit. Each SEND once.
+ * If the vchan dies, those follow-ups run on one fresh VC_OPEN.
+ * --camera-pid=N: optional, so a control field can be compared with :camera.
+ * --selftest: parse the 2026-12-09 reply and exit (no /dev/hab).
  *
  * Writes the same text to stdout and /data/local/tmp/jdrive-hab-live.txt.
  */
@@ -42,6 +46,9 @@
 #define SHOW_CAP 192u
 #define MMID_LIMIT_MS 50000
 #define GLOBAL_LIMIT_S 130
+#define MAP_CAP (32u * 1024u * 1024u)
+/* Public HABMM_EXPIMP_FLAGS_FD. Hypothesis: later drivers return a dma-buf fd in kva. */
+#define HAB_FLAG_FD 0x00010000u
 
 _Static_assert(sizeof(struct hab_export) == 24, "EXPORT struct must be 24 bytes (ioctl 0xc0180a06)");
 _Static_assert(sizeof(struct hab_import) == 32, "IMPORT struct must be 32 bytes (ioctl 0xc0200a07)");
@@ -54,6 +61,7 @@ static int g_outfd = -1;
 static volatile pid_t g_child = 0;
 static volatile sig_atomic_t g_alarmed = 0;
 static int g_try_start = 0;
+static uint32_t g_camera_pid = 0;
 
 static long now_ms(void) {
     struct timespec ts;
@@ -136,11 +144,31 @@ static int ioctl_timed(int fd, unsigned long cmd, void* arg, unsigned sec) {
     return rc;
 }
 
+static void* mmap_timed(size_t len, int prot, int fd, off_t off, unsigned sec) {
+    void* p;
+    int e;
+    g_alarmed = 0;
+    alarm(sec);
+    p = mmap(NULL, len, prot, MAP_SHARED, fd, off);
+    e = errno;
+    alarm(0);
+    if (p == MAP_FAILED && g_alarmed) errno = EINTR;
+    else if (p == MAP_FAILED) errno = e;
+    return p;
+}
+
 static void put_u32(uint8_t* p, uint32_t v) {
     p[0] = (uint8_t)v;
     p[1] = (uint8_t)(v >> 8);
     p[2] = (uint8_t)(v >> 16);
     p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t read_u32(const uint8_t* p) {
+    return (uint32_t)p[0]
+        | ((uint32_t)p[1] << 8)
+        | ((uint32_t)p[2] << 16)
+        | ((uint32_t)p[3] << 24);
 }
 
 struct outcome {
@@ -153,7 +181,209 @@ struct outcome {
     int header_changed;
     const char* start_hit;
     int recv_blocked;
+    int reopened;
+    char followups[80];
 };
+
+struct chan {
+    int fd;
+    uint32_t mmid;
+    uint32_t vcid;
+    void* map;
+    const char* export_state;
+    uint32_t exportid;
+    int alive;
+};
+
+/*
+ * Flat reading of the 2026-12-09 MMID 201 reply (32 bytes after SEND u32 1):
+ *   18 00 00 00 03 00 00 00 24 ea 3c 17 3e 17 00 00
+ *   07 04 00 00 07 04 00 00 00 00 00 00 00 00 00 00
+ * Hypothesis, not a confirmed message ABI:
+ *   w0 size 0x18, w1 type 0x3, w2 export id for IMPORT, w3 remote pid
+ *   (0x173e matched :camera), w4 and w5 a repeated word (0x407).
+ * A second hypothesis, the public hab_header bitfield, is logged too:
+ * size in bits 0..15, type in 16..19, id in 20..31. word0=0x18 is then
+ * payload_size 24, hdr_type 0, hdr_id 0, so it is not the same as w1.
+ */
+struct ctrl_view {
+    int present;
+    unsigned nbytes;
+    uint32_t w[8];
+    unsigned nwords;
+    uint32_t ids[3];
+    const char* id_name[3];
+    int nids;
+};
+
+struct size_cand {
+    uint32_t bytes;
+    const char* name;
+};
+
+struct geom {
+    unsigned header_nz;
+    unsigned frames;
+    unsigned pages_nz;
+    unsigned first_nz;
+    char token[48];
+    char header_hit[96];
+};
+
+static void fill_ctrl(const uint8_t* buf, unsigned n, struct ctrl_view* v) {
+    unsigned i;
+    memset(v, 0, sizeof(*v));
+    if (!buf || n < 4) return;
+    v->nbytes = n;
+    v->nwords = n / 4;
+    if (v->nwords > 8) v->nwords = 8;
+    v->present = 1;
+    for (i = 0; i < v->nwords; i++) v->w[i] = read_u32(buf + i * 4);
+
+    /* w2 is the primary IMPORT id. w3 is the pid hypothesis when type is 3,
+     * so it is not an import id. w4/w5 are extra ids when they are distinct. */
+    if (v->nwords > 2 && v->w[2] != 0) {
+        v->ids[v->nids] = v->w[2];
+        v->id_name[v->nids] = "field2";
+        v->nids++;
+    }
+    for (i = 4; i <= 5 && i < v->nwords && v->nids < 3; i++) {
+        uint32_t id = v->w[i];
+        int k, dup = 0;
+        if (id == 0 || id == v->w[0]) continue;
+        if (v->nwords > 1 && id == v->w[1]) continue;
+        if (v->nwords > 1 && v->w[1] == 3 && v->nwords > 3 && id == v->w[3]) continue;
+        for (k = 0; k < v->nids; k++) if (v->ids[k] == id) dup = 1;
+        if (dup) continue;
+        v->ids[v->nids] = id;
+        v->id_name[v->nids] = (i == 4) ? "field4" : "field5";
+        v->nids++;
+    }
+}
+
+static int collect_sizes(const struct ctrl_view* v, struct size_cand* s, int cap) {
+    int n = 0;
+    uint32_t word = 0;
+    if (v->nwords > 5 && v->w[4] && v->w[4] == v->w[5]) word = v->w[4];
+    else if (v->nwords > 4 && v->w[4]) word = v->w[4];
+    /* 0x407 is not a page-aligned byte length. As a page count it is
+     * 0x407000, which a strict IMPORT can accept. Hypothesis only. */
+    if (word >= 1 && word <= (MAP_CAP / 4096u) && n < cap) {
+        s[n].bytes = word << 12;
+        s[n].name = "dup-word-pages";
+        n++;
+    }
+    if (n < cap) {
+        s[n].bytes = MMAP_SIZE;
+        s[n].name = "window-0x12c1000";
+        n++;
+    }
+    if (n < cap) {
+        s[n].bytes = 0;
+        s[n].name = "size-zero";
+        n++;
+    }
+    return n;
+}
+
+static const uint32_t GEOM_PAIRS[][2] = {
+    {1280, 960}, {1280, 720}, {1920, 1080}, {3840, 2160},
+    {2560, 1440}, {1600, 1300}, {640, 480}, {320, 240},
+};
+
+static void assess_map(const uint8_t* p, size_t n, struct geom* g) {
+    unsigned pi;
+    size_t off;
+    unsigned lim, scan_off;
+    memset(g, 0, sizeof(*g));
+    g->first_nz = ~0u;
+    snprintf(g->token, sizeof(g->token), "none");
+    if (!p || n == 0) return;
+
+    g->header_nz = nonzero(p, n > HDR_PAGE ? HDR_PAGE : (unsigned)n);
+    for (pi = 0; pi < FRAME_SLOTS; pi++) {
+        size_t at = (size_t)HDR_PAGE + (size_t)pi * FRAME_BYTES;
+        unsigned chunk;
+        if (at >= n) break;
+        chunk = 64;
+        if (at + chunk > n) chunk = (unsigned)(n - at);
+        if (chunk >= 16 && nonzero(p + at, chunk)) g->frames++;
+    }
+    for (off = 0; off < n; ) {
+        unsigned chunk = 32;
+        if (g_alarmed) break;
+        if (off + chunk > n) chunk = (unsigned)(n - off);
+        if (nonzero(p + off, chunk)) {
+            g->pages_nz++;
+            if (g->first_nz == ~0u) g->first_nz = (unsigned)off;
+        }
+        if (n - off <= 4096) break;
+        off += 4096;
+    }
+
+    lim = n > 256 ? 256 : (unsigned)n;
+    for (scan_off = 0; scan_off + 8 <= lim; scan_off += 4) {
+        uint32_t a = read_u32(p + scan_off);
+        uint32_t b = read_u32(p + scan_off + 4);
+        for (pi = 0; pi < sizeof(GEOM_PAIRS) / sizeof(GEOM_PAIRS[0]); pi++) {
+            size_t used;
+            int packed = 0;
+            if (a != GEOM_PAIRS[pi][0] || b != GEOM_PAIRS[pi][1]) continue;
+            if (scan_off + 12 <= lim && read_u32(p + scan_off + 8) == a * 2) packed = 1;
+            used = strlen(g->header_hit);
+            if (used + 32 < sizeof(g->header_hit)) {
+                snprintf(g->header_hit + used, sizeof(g->header_hit) - used,
+                         "%s%ux%u@0x%x%s",
+                         used ? "," : "", a, b, scan_off, packed ? "-packed16" : "");
+            }
+            if (g->frames == 0 && strcmp(g->token, "none") == 0)
+                snprintf(g->token, sizeof(g->token), "header-%ux%u", a, b);
+            break;
+        }
+    }
+    if (g->frames > 0) snprintf(g->token, sizeof(g->token), "1280x960-stride2560");
+    else if (strcmp(g->token, "none") == 0 && (g->header_nz || g->pages_nz))
+        snprintf(g->token, sizeof(g->token), "nonzero");
+}
+
+static void log_ctrl(uint32_t mmid, const struct ctrl_view* v) {
+    unsigned i;
+    uint32_t w0;
+    if (!v->present) return;
+    emit("===== control reply =====\n");
+    emit("CTRL flat u32 hypothesis (the 2026-12-09 reading; not a confirmed ABI):\n");
+    for (i = 0; i < v->nwords; i++) {
+        const char* tag = "";
+        if (i == 0) tag = " size";
+        else if (i == 1) tag = " type";
+        else if (i == 2) tag = " field2 import-id hypothesis";
+        else if (i == 3) tag = " field3 pid hypothesis";
+        else if (i == 4) tag = " field4";
+        else if (i == 5) tag = " field5";
+        emitf("CTRL w%u=0x%x (%u)%s\n", i, v->w[i], v->w[i], tag);
+    }
+    w0 = v->nwords > 0 ? v->w[0] : 0;
+    emitf("CTRL packed-header hypothesis: payload_size=%u hdr_type=%u hdr_id=%u session=0x%x signature=0x%x sequence=0x%x\n",
+          w0 & 0xFFFFu,
+          (w0 >> 16) & 0xFu,
+          (w0 >> 20) & 0xFFFu,
+          v->nwords > 1 ? v->w[1] : 0,
+          v->nwords > 2 ? v->w[2] : 0,
+          v->nwords > 3 ? v->w[3] : 0);
+    emit("CTRL packed-header note: public hab_header stores size in bits 0..15 and type in bits 16..19. word0=0x18 is payload_size 24, hdr_type 0, which is a different split from the flat type word.\n");
+    if (v->nwords > 3 && g_camera_pid && v->w[3] == g_camera_pid)
+        emitf("CTRL field3 matches camera_pid=%u\n", g_camera_pid);
+    else if (v->nwords > 3 && g_camera_pid)
+        emitf("CTRL field3=%u does not match camera_pid=%u\n", v->w[3], g_camera_pid);
+    emitf("LIVE_CTRL mmid=%u bytes=%u size=0x%x type=0x%x field2=0x%x field3=0x%x field4=0x%x field5=0x%x\n",
+          mmid, v->nbytes,
+          v->nwords > 0 ? v->w[0] : 0,
+          v->nwords > 1 ? v->w[1] : 0,
+          v->nwords > 2 ? v->w[2] : 0,
+          v->nwords > 3 ? v->w[3] : 0,
+          v->nwords > 4 ? v->w[4] : 0,
+          v->nwords > 5 ? v->w[5] : 0);
+}
 
 static void dump_window(const uint8_t* map, int* changed) {
     unsigned hz, slots = 0, i;
@@ -178,24 +408,27 @@ static void dump_window(const uint8_t* map, int* changed) {
     emitf("window frames_with_data=%u/8 header_changed=%d\n", slots, *changed);
 }
 
-static int do_recv(int fd, int32_t vcid, int nonblock, int index, const uint8_t* map, int* changed) {
+static int do_recv(int fd, int32_t vcid, int nonblock, int index, const uint8_t* map, int* changed,
+                   uint32_t timeout_ms, unsigned alarm_sec, int dump,
+                   uint8_t* copy, unsigned copy_cap, unsigned* copy_n) {
     uint8_t buf[RECV_CAP];
     struct hab_recv rec;
     unsigned show, n;
     int rc;
+    if (copy_n) *copy_n = 0;
     memset(buf, 0, sizeof(buf));
     memset(&rec, 0, sizeof(rec));
     rec.data = (uint64_t)(uintptr_t)buf;
     rec.vcid = vcid;
     rec.sizebytes = sizeof(buf);
-    rec.timeout = RECV_TIMEOUT_MS;
+    rec.timeout = timeout_ms;
     rec.flags = nonblock ? 1u : 0u;
     emitf("RECV[%d] flags=%u timeout_field=%u...\n", index, rec.flags, rec.timeout);
-    rc = ioctl_timed(fd, IOCTL_HAB_RECV, &rec, nonblock ? 1u : 3u);
+    rc = ioctl_timed(fd, IOCTL_HAB_RECV, &rec, alarm_sec);
     if (rc < 0) {
         int e = errno;
         emitf("RECV[%d] failed errno=%d (%s) sizebytes=%u\n", index, e, strerror(e), rec.sizebytes);
-        dump_window(map, changed);
+        if (dump) dump_window(map, changed);
         return e > 0 ? -e : -1;
     }
     n = rec.sizebytes;
@@ -203,7 +436,12 @@ static int do_recv(int fd, int32_t vcid, int nonblock, int index, const uint8_t*
     show = n > SHOW_CAP ? SHOW_CAP : n;
     emitf("RECV[%d] ok sizebytes=%u showing %u\n", index, rec.sizebytes, show);
     if (show) hexdump(buf, show);
-    dump_window(map, changed);
+    if (copy && copy_cap && n) {
+        unsigned c = n > copy_cap ? copy_cap : n;
+        memcpy(copy, buf, c);
+        if (copy_n) *copy_n = c;
+    }
+    if (dump) dump_window(map, changed);
     return (int)n;
 }
 
@@ -228,8 +466,12 @@ static int send_bytes(int fd, int32_t vcid, const char* name, const uint8_t* byt
     return 0;
 }
 
+static int errno_dead(int e) {
+    return e == ENODEV || e == EBADF || e == ENOTTY;
+}
+
 static void result_line(uint32_t mmid, const struct outcome* o) {
-    emitf("LIVE_RESULT mmid=%u open=%s vcid=0x%x export=%s exportid=%u payloads=%d header_changed=%d start_hit=%s recv_blocked=%d\n",
+    emitf("LIVE_RESULT mmid=%u open=%s vcid=0x%x export=%s exportid=%u payloads=%d header_changed=%d start_hit=%s recv_blocked=%d followups=%s reopened=%d\n",
           mmid,
           o->open_state,
           o->vcid,
@@ -238,21 +480,369 @@ static void result_line(uint32_t mmid, const struct outcome* o) {
           o->payloads,
           o->header_changed,
           o->start_hit,
-          o->recv_blocked);
+          o->recv_blocked,
+          o->followups[0] ? o->followups : "none",
+          o->reopened);
+}
+
+static void append_followup(struct outcome* o, const char* name) {
+    size_t len = strlen(o->followups);
+    size_t add = strlen(name);
+    if (len && len + 1 < sizeof(o->followups)) o->followups[len++] = ',';
+    if (len + add >= sizeof(o->followups)) add = sizeof(o->followups) - len - 1;
+    memcpy(o->followups + len, name, add);
+    o->followups[len + add] = 0;
+}
+
+static void emit_import_line(uint32_t mmid, uint32_t id, const char* name, const char* result,
+                             int err, uint32_t size, uint64_t index, uint64_t kva,
+                             unsigned frames, unsigned header_nz, const char* geom) {
+    emitf("LIVE_IMPORT mmid=%u id=0x%x name=%s result=%s errno=%d size=0x%x index=%llu kva=0x%llx frames=%u header_nonzero=%u geometry=%s\n",
+          mmid, id, name, result, err, size,
+          (unsigned long long)index, (unsigned long long)kva,
+          frames, header_nz, geom && geom[0] ? geom : "none");
+}
+
+static void log_map_samples(const uint8_t* p, size_t n, const struct geom* g) {
+    unsigned i;
+    unsigned show = n >= 64 ? 64 : (unsigned)n;
+    emit("imported header first 64:\n");
+    if (show) hexdump(p, show);
+    if (g->header_nz && n > 64) {
+        unsigned more = n > 256 ? 256 : (unsigned)n;
+        emit("imported header first 256:\n");
+        hexdump(p, more);
+    }
+    for (i = 0; i < FRAME_SLOTS; i++) {
+        size_t at = (size_t)HDR_PAGE + (size_t)i * FRAME_BYTES;
+        unsigned chunk;
+        if (at >= n) break;
+        chunk = 64;
+        if (at + chunk > n) chunk = (unsigned)(n - at);
+        if (chunk < 16 || !nonzero(p + at, chunk)) continue;
+        emitf("imported frame[%u] hypothesis offset 0x%zx first 16:\n", i, at);
+        hexdump(p + at, 16);
+    }
+    if (g->first_nz != ~0u && g->first_nz < n) {
+        unsigned chunk = 32;
+        if ((size_t)g->first_nz + chunk > n) chunk = (unsigned)(n - g->first_nz);
+        emitf("imported first nonzero page off=0x%x:\n", g->first_nz);
+        hexdump(p + g->first_nz, chunk);
+    }
+    emitf("imported pages_nonzero=%u header_nonzero=%u frames_with_data=%u/8\n",
+          g->pages_nz, g->header_nz, g->frames);
+    if (g->header_hit[0]) emitf("GEOMETRY header_words=%s\n", g->header_hit);
+    emitf("GEOMETRY token=%s\n", g->token);
+    emit("GEOMETRY note: 1280x960 stride 2560 is a hypothesis, reported when a slot at 0x1000+i*0x258000 is nonzero. header-WxH is a hypothesis scan of the first 256 bytes.\n");
+}
+
+static void* try_one_mmap(int fd, size_t len, off_t off, const char* name) {
+    void* p = mmap_timed(len, PROT_READ, fd, off, 2);
+    if (p == MAP_FAILED) {
+        int e = errno;
+        emitf("IMPORT mmap %s fd=%d off=0x%llx PROT_READ failed errno=%d (%s)\n",
+              name, fd, (unsigned long long)off, e, strerror(e));
+        p = mmap_timed(len, PROT_READ | PROT_WRITE, fd, off, 2);
+        if (p == MAP_FAILED) {
+            emitf("IMPORT mmap %s PROT_READ|WRITE failed errno=%d (%s)\n",
+                  name, errno, strerror(errno));
+            return MAP_FAILED;
+        }
+    }
+    emitf("IMPORT mmap %s ok fd=%d off=0x%llx size=0x%zx\n",
+          name, fd, (unsigned long long)off, len);
+    return p;
+}
+
+/* First mmap that succeeds, in hypothesis order. A zero window is still
+ * reported; a later offset is tried only when the earlier mmap fails. */
+static void* map_imported(int hab_fd, const struct hab_import* im, size_t* mapped, const char** how) {
+    long page = sysconf(_SC_PAGESIZE);
+    size_t want = im->sizebytes;
+    void* p;
+    if (page <= 0) page = 4096;
+    *how = "none";
+    *mapped = 0;
+    if (want == 0) return MAP_FAILED;
+    if (want > MAP_CAP) {
+        emitf("IMPORT size 0x%zx exceeds map cap 0x%x; mapping the prefix\n", want, MAP_CAP);
+        want = MAP_CAP;
+    }
+    *mapped = want;
+    if (im->index <= (uint64_t)(UINT64_MAX / (uint64_t)page)) {
+        off_t off = (off_t)(im->index * (uint64_t)page);
+        if ((off % page) == 0) {
+            p = try_one_mmap(hab_fd, want, off, "index-pageshift");
+            if (p != MAP_FAILED) { *how = "index-pageshift"; return p; }
+        }
+        if ((uint64_t)off != im->index && (im->index % (uint64_t)page) == 0) {
+            p = try_one_mmap(hab_fd, want, (off_t)im->index, "index-raw");
+            if (p != MAP_FAILED) { *how = "index-raw"; return p; }
+        }
+    }
+    if (im->kva > 0 && im->kva < 1024) {
+        p = try_one_mmap((int)im->kva, want, 0, "kva-as-fd");
+        if (p != MAP_FAILED) { *how = "kva-as-fd"; return p; }
+    }
+    if (im->index != 0) {
+        p = try_one_mmap(hab_fd, want, 0, "offset-0");
+        if (p != MAP_FAILED) { *how = "offset-0"; return p; }
+    }
+    return MAP_FAILED;
+}
+
+static int confirm_vchan_dead(struct chan* c, struct outcome* o) {
+    uint8_t b[64];
+    unsigned ncopy = 0;
+    int n;
+    emit("IMPORT returned a dead-vchan errno. One non-blocking RECV checks whether the vchan is actually gone.\n");
+    n = do_recv(c->fd, (int32_t)c->vcid, 1, 900,
+                c->map ? (const uint8_t*)c->map : NULL, &o->header_changed,
+                200, 1, 0, b, sizeof(b), &ncopy);
+    if (n < 0 && errno_dead(-n)) {
+        emit("liveness RECV agrees the vchan is gone. Stopping IMPORT on it.\n");
+        return 1;
+    }
+    emit("liveness RECV still has a vchan. This IMPORT id or size was rejected.\n");
+    return 0;
+}
+
+static void finish_import_ok(struct chan* c, uint32_t requested_id, const char* name, struct hab_import* im) {
+    size_t mapped = 0;
+    const char* how = "none";
+    void* view;
+    struct geom g;
+    int fd_from_kva = (im->kva > 0 && im->kva < 1024) ? (int)im->kva : -1;
+    uint32_t id = im->exportid ? im->exportid : requested_id;
+
+    if (im->sizebytes == 0) {
+        emit("IMPORT ioctl returned sizebytes=0; not mapping\n");
+        emit_import_line(c->mmid, id, name, "ok-empty", 0, 0, im->index, im->kva, 0, 0, "none");
+        return;
+    }
+    view = map_imported(c->fd, im, &mapped, &how);
+    if (view == MAP_FAILED || mapped == 0) {
+        emit("IMPORT ioctl succeeded but no mmap hypothesis mapped the buffer\n");
+        emit_import_line(c->mmid, id, name, "ok-unmap", 0, im->sizebytes, im->index, im->kva, 0, 0, "none");
+        return;
+    }
+    emitf("IMPORT mapped via %s\n", how);
+    g_alarmed = 0;
+    alarm(4);
+    assess_map((const uint8_t*)view, mapped, &g);
+    alarm(0);
+    log_map_samples((const uint8_t*)view, mapped, &g);
+    if (im->sizebytes == MMAP_SIZE)
+        emit("GEOMETRY imported size matches the 0x12c1000 window (hypothesis: 0x1000 header + 8 frames of 0x258000)\n");
+    emit_import_line(c->mmid, id, name, "ok", 0, im->sizebytes, im->index, im->kva,
+                     g.frames, g.header_nz, g.token);
+    munmap(view, mapped);
+    /* Close only a dma-buf fd we actually mapped. A small kva that is the
+     * hab fd itself must stay open. */
+    if (strcmp(how, "kva-as-fd") == 0 && fd_from_kva >= 0 && fd_from_kva != c->fd)
+        close(fd_from_kva);
+}
+
+static int import_ioctl(struct chan* c, uint32_t id, uint32_t size, uint32_t flags,
+                        const char* size_name, struct hab_import* out) {
+    struct hab_import im;
+    int rc;
+    memset(&im, 0, sizeof(im));
+    im.vcid = (int32_t)c->vcid;
+    im.exportid = id;
+    im.sizebytes = size;
+    im.flags = flags;
+    emitf("IMPORT try name=%s id=0x%x size_hyp=%s sizebytes=0x%x flags=0x%x vcid=0x%x\n",
+          size_name, id, size_name, size, flags, c->vcid);
+    rc = ioctl_timed(c->fd, IOCTL_HAB_VC_IMPORT, &im, 2);
+    if (rc < 0) {
+        int e = errno;
+        emitf("IMPORT try failed errno=%d (%s)\n", e, strerror(e));
+        errno = e;
+        return -1;
+    }
+    emitf("IMPORT ioctl ok exportid=0x%x index=%llu kva=0x%llx sizebytes=0x%x flags=0x%x\n",
+          im.exportid,
+          (unsigned long long)im.index,
+          (unsigned long long)im.kva,
+          im.sizebytes, im.flags);
+    *out = im;
+    return 0;
+}
+
+/* 0 = vchan still usable, -1 = vchan is gone. */
+static int try_imports(struct chan* c, struct outcome* o, const struct ctrl_view* v, int primary_only) {
+    struct size_cand sizes[4];
+    int ns, ii, si, nids;
+    if (!v->present || v->nids <= 0) {
+        emit("IMPORT skipped: no candidate export id in the control reply\n");
+        return 0;
+    }
+    ns = collect_sizes(v, sizes, 4);
+    nids = primary_only ? 1 : v->nids;
+    if (nids > v->nids) nids = v->nids;
+    emitf("IMPORT %d id hypothesis(es), %d size hypothesis(es). ioctl 0xc0200a07. flags=0 except one FD-flag try.\n",
+          nids, ns);
+    for (ii = 0; ii < nids; ii++) {
+        int last_err = EINVAL;
+        for (si = 0; si < ns; si++) {
+            struct hab_import im;
+            if (import_ioctl(c, v->ids[ii], sizes[si].bytes, 0, sizes[si].name, &im) == 0) {
+                finish_import_ok(c, v->ids[ii], v->id_name[ii], &im);
+                return 0;
+            }
+            last_err = errno;
+            if (errno_dead(last_err) && confirm_vchan_dead(c, o)) return -1;
+        }
+        if (ii == 0 && ns > 0 && sizes[0].bytes != 0) {
+            struct hab_import im;
+            emit("IMPORT extra try flags=0x10000. Hypothesis: HABMM_EXPIMP_FLAGS_FD returns a dma-buf fd in kva.\n");
+            if (import_ioctl(c, v->ids[ii], sizes[0].bytes, HAB_FLAG_FD, "fd-flag", &im) == 0) {
+                finish_import_ok(c, v->ids[ii], v->id_name[ii], &im);
+                return 0;
+            }
+            last_err = errno;
+            if (errno_dead(last_err) && confirm_vchan_dead(c, o)) return -1;
+        }
+        emit_import_line(c->mmid, v->ids[ii], v->id_name[ii], "fail", last_err, 0, 0, 0, 0, 0, "none");
+    }
+    return 0;
+}
+
+static int export_window(struct chan* c) {
+    struct hab_export ex;
+    int rc;
+    if (!c->map) {
+        c->export_state = "skip";
+        emit("EXPORT skipped: no anonymous window\n");
+        return -1;
+    }
+    memset(&ex, 0, sizeof(ex));
+    ex.buffer = (uint64_t)(uintptr_t)c->map;
+    ex.vcid = (int32_t)c->vcid;
+    ex.sizebytes = MMAP_SIZE;
+    ex.flags = 0;
+    emit("EXPORT...\n");
+    rc = ioctl_timed(c->fd, IOCTL_HAB_VC_EXPORT, &ex, 4);
+    if (rc < 0) {
+        c->export_state = (errno == EINTR) ? "timeout" : "fail";
+        emitf("EXPORT failed errno=%d (%s)\n", errno, strerror(errno));
+        return -1;
+    }
+    c->export_state = "ok";
+    c->exportid = ex.exportid;
+    emitf("EXPORT ok exportid=%u (0x%x) sizebytes=0x%x flags=0\n",
+          ex.exportid, ex.exportid, MMAP_SIZE);
+    return 0;
+}
+
+static int reopen_chan(struct chan* c, struct outcome* o) {
+    struct hab_close cl;
+    struct hab_open req;
+    uint32_t previous = c->exportid;
+    int rc;
+    emit("fresh VC_OPEN. Hypothesis: the peer closed the vchan after the control reply, and one new open can still carry the follow-up SENDs.\n");
+    memset(&cl, 0, sizeof(cl));
+    cl.vcid = (int32_t)c->vcid;
+    emit("VC_CLOSE before fresh open...\n");
+    if (ioctl_timed(c->fd, IOCTL_HAB_VC_CLOSE, &cl, 2) < 0)
+        emitf("VC_CLOSE failed errno=%d (%s)\n", errno, strerror(errno));
+    else
+        emit("VC_CLOSE issued\n");
+    c->alive = 0;
+    memset(&req, 0, sizeof(req));
+    req.mmid = c->mmid;
+    req.timeout = OPEN_TIMEOUT_MS;
+    emit("VC_OPEN (fresh)...\n");
+    rc = ioctl_timed(c->fd, IOCTL_HAB_VC_OPEN, &req, 6);
+    if (rc < 0) {
+        emitf("VC_OPEN fresh failed errno=%d (%s)\n", errno, strerror(errno));
+        return -1;
+    }
+    c->vcid = (uint32_t)req.vcid;
+    c->alive = 1;
+    o->vcid = c->vcid;
+    emitf("VC_OPEN fresh ok vcid=%d (0x%x)\n", req.vcid, (unsigned)req.vcid);
+    if (export_window(c) == 0) {
+        emitf("EXPORT fresh ok exportid=%u (previous exportid=%u)\n", c->exportid, previous);
+        if (strcmp(o->export_state, "ok") != 0) {
+            o->export_state = "ok";
+            o->exportid = c->exportid;
+        }
+    }
+    return 0;
+}
+
+static int maybe_reopen(struct chan* c, struct outcome* o, int* used) {
+    if (c->alive) return 0;
+    if (*used) {
+        emit("vchan is down and the one fresh VC_OPEN was already used\n");
+        return -1;
+    }
+    *used = 1;
+    if (reopen_chan(c, o) == 0) {
+        o->reopened = 1;
+        return 0;
+    }
+    return -1;
+}
+
+static int build_followup(const struct chan* c, int which, uint8_t* raw, unsigned* n, const char** name) {
+    static const char* names[] = { "export-id-le", "cmd1-exportid-size", "cmd1-geometry" };
+    *name = names[which];
+    memset(raw, 0, 16);
+    if (which == 0) {
+        if (strcmp(c->export_state, "ok") != 0) return 0;
+        put_u32(raw, c->exportid);
+        *n = 4;
+        return 1;
+    }
+    if (which == 1) {
+        if (strcmp(c->export_state, "ok") != 0) return 0;
+        put_u32(raw, 1);
+        put_u32(raw + 4, c->exportid);
+        put_u32(raw + 8, MMAP_SIZE);
+        *n = 12;
+        return 1;
+    }
+    put_u32(raw, 1);
+    put_u32(raw + 4, 1280);
+    put_u32(raw + 8, 960);
+    put_u32(raw + 12, 2560);
+    *n = 16;
+    return 1;
+}
+
+static void consider_payload(struct chan* c, struct outcome* o, const uint8_t* msg, unsigned msg_n, const char* why) {
+    struct ctrl_view ctrl;
+    fill_ctrl(msg, msg_n, &ctrl);
+    if (!ctrl.present) return;
+    emitf("parsing RECV after %s\n", why);
+    log_ctrl(c->mmid, &ctrl);
+    if (ctrl.nwords > 1 && ctrl.w[1] == 3 && ctrl.nids > 0) {
+        if (try_imports(c, o, &ctrl, 0) < 0) c->alive = 0;
+    } else {
+        emit("payload is not flat type 3 with an import id; IMPORT not attempted for it\n");
+    }
 }
 
 static void run_mmid(uint32_t mmid) {
     struct outcome o;
-    int fd, rc, i, empty_run = 0, nonblock = 0, fatal = 0;
+    struct chan c;
+    int i, empty_run = 0, nonblock = 0, fatal = 0;
     void* map = MAP_FAILED;
     memset(&o, 0, sizeof(o));
+    memset(&c, 0, sizeof(c));
     o.open_state = "fail";
     o.export_state = "skip";
     o.start_hit = "skipped";
+    c.mmid = mmid;
+    c.export_state = "skip";
+    c.fd = -1;
 
     emitf("--- MMID %u live ---\n", mmid);
-    fd = open(HAB_PATH, O_RDWR | O_CLOEXEC);
-    if (fd < 0) {
+    c.fd = open(HAB_PATH, O_RDWR | O_CLOEXEC);
+    if (c.fd < 0) {
         o.open_errno = errno;
         emitf("open FAILED errno=%d (%s)\n", errno, strerror(errno));
         result_line(mmid, &o);
@@ -262,21 +852,24 @@ static void run_mmid(uint32_t mmid) {
 
     {
         struct hab_open req;
+        int rc;
         memset(&req, 0, sizeof(req));
         req.mmid = mmid;
         req.timeout = OPEN_TIMEOUT_MS;
         emit("VC_OPEN...\n");
-        rc = ioctl_timed(fd, IOCTL_HAB_VC_OPEN, &req, 6);
+        rc = ioctl_timed(c.fd, IOCTL_HAB_VC_OPEN, &req, 6);
         if (rc < 0) {
             o.open_errno = errno;
             o.open_state = (errno == EINTR) ? "timeout" : "fail";
             emitf("VC_OPEN failed errno=%d (%s)\n", errno, strerror(errno));
-            close(fd);
+            close(c.fd);
             result_line(mmid, &o);
             _exit(3);
         }
         o.open_state = "ok";
         o.vcid = (uint32_t)req.vcid;
+        c.vcid = o.vcid;
+        c.alive = 1;
         emitf("VC_OPEN ok vcid=%d (0x%x)\n", req.vcid, (unsigned)req.vcid);
     }
 
@@ -285,9 +878,11 @@ static void run_mmid(uint32_t mmid) {
         emitf("anon mmap(0x%x) FAILED errno=%d (%s)\n", MMAP_SIZE, errno, strerror(errno));
         map = NULL;
         o.export_state = "skip";
+        c.export_state = "skip";
     } else {
         volatile uint8_t* b = (volatile uint8_t*)map;
         size_t off;
+        c.map = map;
         emitf("anon mmap: ok size=0x%x\n", MMAP_SIZE);
         emit("faulting anonymous window before EXPORT...\n");
         for (off = 0; off < MMAP_SIZE; off += 4096) b[off] = 0;
@@ -295,25 +890,11 @@ static void run_mmid(uint32_t mmid) {
         emit("header before EXPORT:\n");
         dump_window((const uint8_t*)map, &o.header_changed);
         o.header_changed = 0; /* the zero page is the baseline, not a frame */
-
-        {
-            struct hab_export ex;
-            memset(&ex, 0, sizeof(ex));
-            ex.buffer = (uint64_t)(uintptr_t)map;
-            ex.vcid = (int32_t)o.vcid;
-            ex.sizebytes = MMAP_SIZE;
-            ex.flags = 0;
-            emit("EXPORT...\n");
-            rc = ioctl_timed(fd, IOCTL_HAB_VC_EXPORT, &ex, 4);
-            if (rc < 0) {
-                o.export_state = (errno == EINTR) ? "timeout" : "fail";
-                emitf("EXPORT failed errno=%d (%s)\n", errno, strerror(errno));
-            } else {
-                o.export_state = "ok";
-                o.exportid = ex.exportid;
-                emitf("EXPORT ok exportid=%u (0x%x) sizebytes=0x%x flags=0\n",
-                      ex.exportid, ex.exportid, MMAP_SIZE);
-            }
+        if (export_window(&c) == 0) {
+            o.export_state = "ok";
+            o.exportid = c.exportid;
+        } else {
+            o.export_state = c.export_state;
         }
         usleep(300000);
         emit("header after EXPORT:\n");
@@ -322,7 +903,9 @@ static void run_mmid(uint32_t mmid) {
 
     emit("===== passive RECV (second vchan) =====\n");
     for (i = 0; i < 6 && o.payloads < 4 && !fatal; i++) {
-        int n = do_recv(fd, (int32_t)o.vcid, nonblock, i, map == NULL ? NULL : (const uint8_t*)map, &o.header_changed);
+        int n = do_recv(c.fd, (int32_t)c.vcid, nonblock, i,
+                        c.map ? (const uint8_t*)c.map : NULL, &o.header_changed,
+                        RECV_TIMEOUT_MS, nonblock ? 1u : 3u, 1, NULL, 0, NULL);
         if (n > 0) {
             o.payloads++;
             empty_run = 0;
@@ -337,8 +920,9 @@ static void run_mmid(uint32_t mmid) {
                 nonblock = 1;
                 emit("NOTE: RECV did not return on its own. The timeout word was not honored or the wait is longer than the alarm. Further RECVs use non-blocking flag 1.\n");
             }
-        } else if (-n == EBADF || -n == ENOTTY || -n == ENODEV) {
+        } else if (errno_dead(-n)) {
             fatal = 1;
+            c.alive = 0;
             emit("RECV hard failure; stopping this MMID's listen\n");
         } else {
             empty_run++;
@@ -354,69 +938,95 @@ static void run_mmid(uint32_t mmid) {
         if (!g_try_start) {
             o.start_hit = "skipped";
             emit("START candidates not requested (pass --try-start)\n");
-        } else if (o.vcid == 0) {
+        } else if (o.vcid == 0 && c.vcid == 0) {
             o.start_hit = "skipped";
             emit("skipping START candidates: vcid is 0\n");
         } else if (o.payloads > 0) {
             o.start_hit = "skipped";
             emit("skipping START candidates: passive RECV already returned a payload\n");
         } else {
-            struct cand {
-                const char* name;
-                uint8_t raw[16];
-                unsigned n;
-                int use;
-            } cands[4];
-            int ci;
-            memset(cands, 0, sizeof(cands));
-            cands[0].name = "u32-cmd-1";
-            put_u32(cands[0].raw, 1);
-            cands[0].n = 4;
-            cands[0].use = 1;
-            cands[1].name = "export-id-le";
-            put_u32(cands[1].raw, o.exportid);
-            cands[1].n = 4;
-            cands[1].use = (strcmp(o.export_state, "ok") == 0);
-            cands[2].name = "cmd1-exportid-size";
-            put_u32(cands[2].raw, 1);
-            put_u32(cands[2].raw + 4, o.exportid);
-            put_u32(cands[2].raw + 8, MMAP_SIZE);
-            cands[2].n = 12;
-            cands[2].use = (strcmp(o.export_state, "ok") == 0);
-            cands[3].name = "cmd1-geometry";
-            put_u32(cands[3].raw, 1);
-            put_u32(cands[3].raw + 4, 1280);
-            put_u32(cands[3].raw + 8, 960);
-            put_u32(cands[3].raw + 12, 2560);
-            cands[3].n = 16;
-            cands[3].use = 1;
-
+            uint8_t cmd[4];
+            int reopen_used = 0;
+            int delivered = 0;
+            int which;
+            int retried[3];
             o.start_hit = "none";
-            emit("===== candidate START (explicit --try-start, once each, no retry) =====\n");
-            emit("hypotheses only: command word 1, the export id, and the unconfirmed 1280x960 stride-2560 geometry\n");
-            for (ci = 0; ci < 4; ci++) {
-                int n;
-                if (!cands[ci].use) {
-                    emitf("SEND %s skipped (export did not succeed)\n", cands[ci].name);
-                    continue;
+            memset(retried, 0, sizeof(retried));
+            put_u32(cmd, 1);
+            emit("===== candidate START (explicit --try-start) =====\n");
+            emit("hypotheses only. A control reply is parsed and IMPORTed before follow-up SENDs. The reply does not stop the sequence.\n");
+            emit("follow-ups, once each: export-id-le, cmd1-exportid-size {1, exportid, 0x12c1000}, cmd1-geometry {1, 1280, 960, 2560}.\n");
+
+            if (send_bytes(c.fd, (int32_t)c.vcid, "u32-cmd-1", cmd, 4) == 0) {
+                delivered = 1;
+            } else if (errno_dead(errno)) {
+                c.alive = 0;
+                if (maybe_reopen(&c, &o, &reopen_used) == 0 &&
+                    send_bytes(c.fd, (int32_t)c.vcid, "u32-cmd-1", cmd, 4) == 0) {
+                    delivered = 1;
                 }
-                if (send_bytes(fd, (int32_t)o.vcid, cands[ci].name, cands[ci].raw, cands[ci].n) < 0
-                    && errno == EINTR) {
-                    emitf("SEND %s interrupted; not retrying it\n", cands[ci].name);
-                }
-                n = do_recv(fd, (int32_t)o.vcid, 0, 100 + ci, map == NULL ? NULL : (const uint8_t*)map, &o.header_changed);
+            } else if (errno == EINTR) {
+                emit("SEND u32-cmd-1 interrupted; not retrying it\n");
+            }
+
+            if (delivered && c.alive) {
+                uint8_t msg[256];
+                unsigned msg_n = 0;
+                int n = do_recv(c.fd, (int32_t)c.vcid, 0, 100,
+                                c.map ? (const uint8_t*)c.map : NULL, &o.header_changed,
+                                RECV_TIMEOUT_MS, 3, 1, msg, sizeof(msg), &msg_n);
                 if (n > 0) {
                     o.payloads++;
-                    o.start_hit = cands[ci].name;
-                    emitf("START HIT %s (RECV returned %d bytes). Collecting up to 3 more, then stopping candidates.\n",
-                          cands[ci].name, n);
-                    for (i = 0; i < 3; i++) {
-                        int more = do_recv(fd, (int32_t)o.vcid, 0, 200 + i,
-                                           map == NULL ? NULL : (const uint8_t*)map, &o.header_changed);
-                        if (more > 0) o.payloads++;
-                        else break;
+                    o.start_hit = "u32-cmd-1";
+                    emit("START HIT u32-cmd-1. Parsing before any further RECV so a dead follow-up read cannot run first.\n");
+                    consider_payload(&c, &o, msg, msg_n, "u32-cmd-1");
+                    if (!c.alive && maybe_reopen(&c, &o, &reopen_used) == 0) {
+                        struct ctrl_view again;
+                        fill_ctrl(msg, msg_n, &again);
+                        emit("IMPORT retry on the fresh vchan. Hypothesis: the export id may still be valid after the first vchan closed. Primary id only.\n");
+                        if (again.nwords > 1 && again.w[1] == 3 && again.nids > 0 &&
+                            try_imports(&c, &o, &again, 1) < 0) {
+                            c.alive = 0;
+                        }
                     }
-                    break;
+                } else if (n < 0 && errno_dead(-n)) {
+                    c.alive = 0;
+                }
+            }
+
+            for (which = 0; which < 3; which++) {
+                uint8_t raw[16];
+                unsigned nlen = 0;
+                const char* name = NULL;
+                uint8_t msg[256];
+                unsigned msg_n = 0;
+                int rn;
+                if (!c.alive && maybe_reopen(&c, &o, &reopen_used) != 0) break;
+                if (!build_followup(&c, which, raw, &nlen, &name)) {
+                    emitf("SEND %s skipped (export did not succeed)\n", name);
+                    continue;
+                }
+                if (send_bytes(c.fd, (int32_t)c.vcid, name, raw, nlen) < 0) {
+                    if (errno_dead(errno) && !retried[which]) {
+                        retried[which] = 1;
+                        c.alive = 0;
+                        which--;
+                    } else if (errno == EINTR) {
+                        emitf("SEND %s interrupted; not retrying it\n", name);
+                    }
+                    continue;
+                }
+                append_followup(&o, name);
+                rn = do_recv(c.fd, (int32_t)c.vcid, 0, 110 + which,
+                             c.map ? (const uint8_t*)c.map : NULL, &o.header_changed,
+                             500, 1, 1, msg, sizeof(msg), &msg_n);
+                if (rn > 0) {
+                    o.payloads++;
+                    emitf("FOLLOWUP HIT %s (RECV returned %d bytes). Sequence continues with the remaining SENDs.\n",
+                          name, rn);
+                    consider_payload(&c, &o, msg, msg_n, name);
+                } else if (rn < 0 && errno_dead(-rn)) {
+                    c.alive = 0;
                 }
             }
         }
@@ -425,17 +1035,17 @@ static void run_mmid(uint32_t mmid) {
     if (strcmp(o.open_state, "ok") == 0) {
         struct hab_close cl;
         memset(&cl, 0, sizeof(cl));
-        cl.vcid = (int32_t)o.vcid;
+        cl.vcid = (int32_t)c.vcid;
         emit("VC_CLOSE...\n");
-        if (ioctl_timed(fd, IOCTL_HAB_VC_CLOSE, &cl, 2) < 0)
+        if (ioctl_timed(c.fd, IOCTL_HAB_VC_CLOSE, &cl, 2) < 0)
             emitf("VC_CLOSE failed errno=%d (%s)\n", errno, strerror(errno));
         else
             emit("VC_CLOSE issued\n");
     }
     g_alarmed = 0;
     alarm(2);
-    if (map && map != MAP_FAILED) munmap(map, MMAP_SIZE);
-    close(fd);
+    if (c.map) munmap(c.map, MMAP_SIZE);
+    close(c.fd);
     alarm(0);
     result_line(mmid, &o);
     _exit(0);
@@ -502,11 +1112,89 @@ static void launch_mmid(uint32_t mmid) {
     }
 }
 
+static int selftest(void) {
+    static const uint8_t msg[32] = {
+        0x18, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
+        0x24, 0xea, 0x3c, 0x17, 0x3e, 0x17, 0x00, 0x00,
+        0x07, 0x04, 0x00, 0x00, 0x07, 0x04, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+    struct ctrl_view v;
+    struct size_cand sz[4];
+    struct geom g;
+    uint8_t* buf;
+    int ns;
+    fill_ctrl(msg, 32, &v);
+    if (!v.present || v.nwords != 8) {
+        emit("SELFTEST fail present\n");
+        return 1;
+    }
+    if (v.w[0] != 0x18 || v.w[1] != 3 || v.w[2] != 0x173cea24 || v.w[3] != 0x173e
+        || v.w[4] != 0x407 || v.w[5] != 0x407 || v.w[6] != 0 || v.w[7] != 0) {
+        emit("SELFTEST fail words\n");
+        return 2;
+    }
+    if (v.nids != 2 || v.ids[0] != 0x173cea24 || strcmp(v.id_name[0], "field2") != 0
+        || v.ids[1] != 0x407 || strcmp(v.id_name[1], "field4") != 0) {
+        emit("SELFTEST fail ids\n");
+        return 3;
+    }
+    ns = collect_sizes(&v, sz, 4);
+    if (ns < 3 || sz[0].bytes != (0x407u << 12) || strcmp(sz[0].name, "dup-word-pages") != 0
+        || sz[1].bytes != MMAP_SIZE || sz[2].bytes != 0) {
+        emit("SELFTEST fail sizes\n");
+        return 4;
+    }
+    if ((unsigned)IOCTL_HAB_VC_IMPORT != 0xc0200a07u) {
+        emitf("SELFTEST fail import ioctl 0x%x\n", (unsigned)IOCTL_HAB_VC_IMPORT);
+        return 5;
+    }
+    buf = (uint8_t*)calloc(1, 64);
+    if (!buf) return 9;
+    assess_map(buf, 64, &g);
+    if (strcmp(g.token, "none") != 0 || g.header_nz || g.frames) {
+        emitf("SELFTEST fail zero geom %s\n", g.token);
+        free(buf);
+        return 6;
+    }
+    free(buf);
+
+    buf = (uint8_t*)calloc(1, 32);
+    if (!buf) return 9;
+    put_u32(buf + 8, 1280);
+    put_u32(buf + 12, 960);
+    put_u32(buf + 16, 2560);
+    assess_map(buf, 32, &g);
+    if (strcmp(g.token, "header-1280x960") != 0 || !strstr(g.header_hit, "1280x960")
+        || !strstr(g.header_hit, "packed16")) {
+        emitf("SELFTEST fail header token=%s hit=%s\n", g.token, g.header_hit);
+        free(buf);
+        return 7;
+    }
+    free(buf);
+
+    buf = (uint8_t*)calloc(1, HDR_PAGE + 64);
+    if (!buf) return 9;
+    buf[HDR_PAGE] = 0xff;
+    assess_map(buf, HDR_PAGE + 64, &g);
+    if (g.frames != 1 || strcmp(g.token, "1280x960-stride2560") != 0) {
+        emitf("SELFTEST fail frame token=%s frames=%u\n", g.token, g.frames);
+        free(buf);
+        return 8;
+    }
+    free(buf);
+    emit("SELFTEST ok\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     int i;
     struct sigaction sa;
     for (i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--selftest") == 0) return selftest();
         if (strcmp(argv[i], "--try-start") == 0) g_try_start = 1;
+        else if (strncmp(argv[i], "--camera-pid=", 13) == 0)
+            g_camera_pid = (uint32_t)strtoul(argv[i] + 13, NULL, 10);
     }
     g_outfd = open(OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     memset(&sa, 0, sizeof(sa));
@@ -516,9 +1204,9 @@ int main(int argc, char** argv) {
     sigaction(SIGALRM, &sa, NULL);
     alarm(GLOBAL_LIMIT_S);
 
-    emit("JDrive HAB live capture v15\n");
-    emitf("pid=%d try_start=%d mmid_limit=%d ms global_limit=%d s\n",
-          (int)getpid(), g_try_start, MMID_LIMIT_MS, GLOBAL_LIMIT_S);
+    emit("JDrive HAB live capture v16\n");
+    emitf("pid=%d try_start=%d camera_pid_arg=%u mmid_limit=%d ms global_limit=%d s\n",
+          (int)getpid(), g_try_start, g_camera_pid, MMID_LIMIT_MS, GLOBAL_LIMIT_S);
     emit("does not stop other clients. second vchan on MMID 201 and 202 only (203/204 are left to the Probe).\n");
     emitf("ioctl SEND=0x%08x RECV=0x%08x OPEN=0x%08x CLOSE=0x%08x EXPORT=0x%08x IMPORT=0x%08x\n",
           (unsigned)IOCTL_HAB_SEND, (unsigned)IOCTL_HAB_RECV, (unsigned)IOCTL_HAB_VC_OPEN,
@@ -528,11 +1216,12 @@ int main(int argc, char** argv) {
           sizeof(struct hab_open), sizeof(struct hab_send));
     emit("frame geometry is a hypothesis, not a fact: 1280x960 packed-16, stride 2560, 0x258000/frame, window 0x12c1000 = 0x1000 header + 8 frames.\n");
     if (g_try_start) {
-        emit("candidate messages (hypotheses, at most once each, only after a quiet passive listen):\n");
+        emit("sequence after a quiet listen (each SEND at most once):\n");
         emit("  1. u32-cmd-1: 01 00 00 00\n");
-        emit("  2. export-id-le: EXPORT's export id, 4 bytes little-endian (skipped if EXPORT failed)\n");
-        emit("  3. cmd1-exportid-size: u32 1, u32 exportid, u32 0x12c1000\n");
-        emit("  4. cmd1-geometry: u32 1, u32 1280, u32 960, u32 2560\n");
+        emit("  2. if that RECV is a flat type-3 control message, parse it and IMPORT field2 (then field4/field5 if distinct) before any further RECV\n");
+        emit("  3. follow-ups on the same vchan if it is still open, otherwise once on a fresh VC_OPEN:\n");
+        emit("     export-id-le; cmd1-exportid-size u32 1, u32 exportid, u32 0x12c1000; cmd1-geometry u32 1, u32 1280, u32 960, u32 2560\n");
+        emit("A control reply does not end the sequence and does not close the vchan by itself.\n");
     } else {
         emit("passive listen only. --try-start was not passed, so no SEND will be issued.\n");
     }

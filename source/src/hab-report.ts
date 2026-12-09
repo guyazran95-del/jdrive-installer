@@ -202,9 +202,107 @@ export interface LiveStatusLine {
   kind: "ok" | "warn";
 }
 
+export interface LiveCtrl {
+  mmid: number;
+  bytes: number;
+  size: string;
+  type: string;
+  field2: string;
+  field3: string;
+  field4: string;
+  field5: string;
+}
+
+export interface LiveImport {
+  mmid: number;
+  id: string;
+  name: string;
+  result: string;
+  errno: number;
+  size: string;
+  frames: number;
+  headerNonzero: number;
+  geometry: string;
+}
+
+const LIVE_CTRL_RE =
+  /LIVE_CTRL mmid=(\d+) bytes=(\d+) size=(\S+) type=(\S+) field2=(\S+) field3=(\S+) field4=(\S+) field5=(\S+)/g;
+
+const LIVE_IMPORT_RE =
+  /LIVE_IMPORT mmid=(\d+) id=(\S+) name=(\S+) result=(\S+) errno=(\d+) size=(\S+) index=\S+ kva=\S+ frames=(\d+) header_nonzero=(\d+) geometry=(\S+)/g;
+
+export function parseLiveCtrls(log: string): LiveCtrl[] {
+  const out: LiveCtrl[] = [];
+  for (const m of log.matchAll(LIVE_CTRL_RE)) {
+    out.push({
+      mmid: Number(m[1]),
+      bytes: Number(m[2]),
+      size: m[3],
+      type: m[4],
+      field2: m[5],
+      field3: m[6],
+      field4: m[7],
+      field5: m[8],
+    });
+  }
+  return out;
+}
+
+export function parseLiveImports(log: string): LiveImport[] {
+  const out: LiveImport[] = [];
+  for (const m of log.matchAll(LIVE_IMPORT_RE)) {
+    out.push({
+      mmid: Number(m[1]),
+      id: m[2],
+      name: m[3],
+      result: m[4],
+      errno: Number(m[5]),
+      size: m[6],
+      frames: Number(m[7]),
+      headerNonzero: Number(m[8]),
+      geometry: m[9],
+    });
+  }
+  return out;
+}
+
+function importResultHebrew(result: string): string {
+  switch (result) {
+    case "ok":
+      return "ייבוא הצליח";
+    case "ok-empty":
+      return "ה־ioctl הצליח והגודל שחזר הוא 0";
+    case "ok-unmap":
+      return "ה־ioctl הצליח ומיפוי הזיכרון נכשל";
+    default:
+      return "ייבוא נכשל";
+  }
+}
+
+function geometryHebrew(geometry: string): string {
+  if (geometry === "1280x960-stride2560") return "נראית גאומטריה 1280×960";
+  if (geometry.startsWith("header-")) return `נמצאו מילים של רזולוציה בכותרת (${geometry.slice(7)})`;
+  if (geometry === "nonzero") return "יש נתונים בזיכרון, בלי גאומטריה מזוהה";
+  return "הזיכרון שנקרא נשאר אפסים";
+}
+
+function liveReopened(log: string): boolean {
+  return /LIVE_RESULT[^\n]*\breopened=1\b/.test(log);
+}
+
+function liveFollowupText(log: string): string {
+  const names = [...log.matchAll(/LIVE_RESULT[^\n]*\bfollowups=(\S+)/g)]
+    .map((m) => m[1])
+    .filter((name) => name && name !== "none");
+  if (names.length === 0) return "";
+  return `הודעות המשך שנשלחו: ${names.map((name) => name.replace(/,/g, ", ")).join(" · ")}.`;
+}
+
 export function liveStatusLine(log: string): LiveStatusLine {
   const cameraUp = cameraWasUp(log);
   const rows = parseLiveResults(log);
+  const ctrls = parseLiveCtrls(log);
+  const imports = parseLiveImports(log);
   const cam = cameraUp
     ? "מצלמת JConfig רצה בזמן הלכידה."
     : "תהליך המצלמה של JConfig לא רץ — כדאי לחזור על הלכידה כשהמצלמות על המסך.";
@@ -220,12 +318,23 @@ export function liveStatusLine(log: string): LiveStatusLine {
     const start =
       r.startHit !== "none" && r.startHit !== "skipped" ? `התחלה=${r.startHit}` : "";
     const blocked = r.recvBlocked ? "RECV נחסם עד האזעקה" : "";
-    return [`${r.mmid}: ${got}`, hdr, start, blocked].filter(Boolean).join(", ");
+    const ctrl = ctrls.find((c) => c.mmid === r.mmid);
+    const ctrlBit = ctrl ? `בקרה type=${ctrl.type} field2=${ctrl.field2}` : "";
+    const impBit = imports
+      .filter((item) => item.mmid === r.mmid)
+      .map((item) => `ייבוא ${item.result} ${item.geometry}`)
+      .join(" ");
+    return [`${r.mmid}: ${got}`, hdr, start, blocked, ctrlBit, impBit].filter(Boolean).join(", ");
   });
   const anyData = rows.some(
     (r) => r.payloads > 0 || r.headerChanged || (r.startHit !== "none" && r.startHit !== "skipped"),
   );
-  const lead = anyData ? "יש ממצא בדוח." : "אין פריים על הערוץ השני.";
+  const importFrames = imports.some((item) => item.result === "ok" && (item.frames > 0 || item.geometry.startsWith("header-") || item.geometry === "1280x960-stride2560" || item.geometry === "nonzero"));
+  const importMappedEmpty = imports.some((item) => item.result === "ok" && item.frames === 0 && item.geometry === "none");
+  let lead = anyData ? "יש ממצא בדוח." : "אין פריים על הערוץ השני.";
+  if (importFrames) lead = "ייבוא החזיר נתונים מהזיכרון.";
+  else if (importMappedEmpty) lead = "ייבוא הצליח והזיכרון שנקרא היה אפסים.";
+  else if (ctrls.length > 0) lead = "התקבלה הודעת בקרה.";
   return {
     text: `${lead} ${cam} ${bits.join(" · ")}. הורידו את הדוח ושלחו אותו.`,
     kind: cameraUp ? "ok" : "warn",
@@ -235,6 +344,8 @@ export function liveStatusLine(log: string): LiveStatusLine {
 export function liveHebrewSummary(log: string): string {
   const cameraUp = cameraWasUp(log);
   const rows = parseLiveResults(log);
+  const ctrls = parseLiveCtrls(log);
+  const imports = parseLiveImports(log);
   const lines = [
     "===== סיכום לכידה =====",
     cameraUp
@@ -257,6 +368,21 @@ export function liveHebrewSummary(log: string): string {
     ];
     lines.push(parts.join(" · "));
   }
+  for (const ctrl of ctrls) {
+    lines.push(
+      `הודעת בקרה MMID ${ctrl.mmid}: ${ctrl.bytes} בתים, size=${ctrl.size}, type=${ctrl.type}, field2=${ctrl.field2} (השערה: מזהה ייצוא לייבוא), field3=${ctrl.field3} (השערה: pid), field4=${ctrl.field4}, field5=${ctrl.field5}.`,
+    );
+  }
+  for (const item of imports) {
+    lines.push(
+      `ייבוא MMID ${item.mmid} ${item.name} id=${item.id}: ${importResultHebrew(item.result)}, גודל=${item.size}, פריימים=${item.frames}, ${geometryHebrew(item.geometry)}.`,
+    );
+  }
+  if (liveReopened(log)) {
+    lines.push("אחד הערוצים נסגר אחרי התשובה ונפתח מחדש להודעות ההמשך.");
+  }
+  const followups = liveFollowupText(log);
+  if (followups) lines.push(followups);
   lines.push(
     "הלוג המלא, dumpsys, ו־logcat נמצאים מתחת. זה דיווח קריאה בלבד: JConfig לא נעצר.",
   );

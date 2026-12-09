@@ -51,6 +51,16 @@ struct hab_export {
     uint32_t flags;
 };
 
+/*
+ * IMPORT 0xc0200a07. Hypothesis from the field roles in this struct
+ * (public HAB ioctl shape, not a trace of the camera client):
+ *   in:  vcid, exportid, sizebytes, flags
+ *   out: index, kva, sizebytes
+ * sizebytes has to match the export and be page-aligned on strict drivers.
+ * index is the mmap page cookie (userspace offset = index * page size) for
+ * mmap(MAP_SHARED) on the hab fd. kva is not a user pointer on the classic
+ * driver; a small integer there may be a dma-buf fd on later drivers.
+ */
 struct hab_import {
     uint64_t index;
     uint64_t kva;
