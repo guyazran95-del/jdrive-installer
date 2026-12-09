@@ -123,6 +123,7 @@
           הבדיקה עוצרת את ההקלטה של JConfig (אם הוא חוזר מיד, מנוטרל זמנית ומשוחזר אוטומטית),
           ואז מריצה את בדיקת פרוטוקול ה־HAB על <code>/dev/hab</code> (ערוצים 201–204).
           כל ערוץ מוגבל בזמן, כך שהבדיקה לא נתקעת, והפלט מוצג חי.
+          הסיכום בסוף מפריד בין ערוץ שלא קיים, ערוץ שנפתח בלי זרם, וערוץ שבאמת תפוס.
           כפתור ההורדה זמין כל הזמן ומכיל את מה שנאסף עד כה. «עצור והורד» מסיים מיד ומשחזר את JConfig.
         </p>
         <div class="actions">
@@ -143,9 +144,42 @@
         <pre id="probe-output" class="output output-tall" hidden></pre>
       </section>
 
-      <section class="card card-tools" id="shell-card">
+      <section class="card card-tools" id="live-card">
         <div class="card-head">
           <span class="step">5</span>
+          <h2>לכידת סשן חי</h2>
+        </div>
+        <p class="hint">
+          לחיצה אחת, בזמן שמצלמות JConfig <strong>כבר מוצגות על המסך</strong>.
+          הפעולה לא עוצרת את JConfig.
+          נפתח ערוץ נוסף על MMID 201 ו־202, מייצאים חלון זיכרון, ומאזינים לפריימים.
+          אם לא מגיע פריים, נשלחות עד ארבע הודעות התחלה מועמדות — פעם אחת כל אחת, עם לוג מלא, בלי לולאה.
+          בנוסף נאסף מה שה־shell יכול לקרוא: תהליך המצלמה, <span dir="ltr">/dev/hab</span>,
+          <span dir="ltr">dumpsys media.camera</span>, ו־logcat מסונן.
+          השאירו את המצלמות על המסך עד שהסטטוס אומר שהלכידה הסתיימה (כדקה עד שתיים).
+          בסיום מורידים את הדוח ושולחים אותו.
+        </p>
+        <div class="actions">
+          <button type="button" id="live-btn" class="btn btn-primary" disabled>
+            לכידת סשן חי
+          </button>
+          <button type="button" id="live-stop-btn" class="btn btn-ghost" hidden>
+            עצור והורד
+          </button>
+          <button type="button" id="live-download-btn" class="btn btn-ghost" hidden>
+            הורדת הדוח (.txt)
+          </button>
+          <button type="button" id="live-zip-btn" class="btn btn-ghost" hidden>
+            הורדת ZIP
+          </button>
+        </div>
+        <p id="live-status" class="status" role="status"></p>
+        <pre id="live-output" class="output output-tall" hidden></pre>
+      </section>
+
+      <section class="card card-tools" id="shell-card">
+        <div class="card-head">
+          <span class="step">6</span>
           <h2>הדבק פקודה והרץ</h2>
         </div>
         <p class="hint">
@@ -175,7 +209,7 @@
 
       <section class="card card-tools" id="rec-card">
         <div class="card-head">
-          <span class="step">6</span>
+          <span class="step">7</span>
           <h2>הקלט אפליקציה</h2>
         </div>
         <p class="hint">
@@ -222,7 +256,7 @@
 
       <section class="card card-tools" id="dump-card">
         <div class="card-head">
-          <span class="step">7</span>
+          <span class="step">8</span>
           <h2>דאמפ מצלמות</h2>
         </div>
         <p class="hint">
@@ -254,7 +288,7 @@
       </section>
 
       <footer class="foot">
-        <p>JDrive Installer · v14 · JDrive 0.4.0 · Aurora Store 4.8.5 · הדבק פקודה והרץ</p>
+        <p>JDrive Installer · v15 · JDrive 0.4.0 · Aurora Store 4.8.5 · לכידת סשן חי</p>
       </footer>
     </div>
     <script type="module" src="/src/main.ts"></script>

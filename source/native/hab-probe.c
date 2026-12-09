@@ -1,12 +1,13 @@
 /*
  * Standalone on-car HAB protocol probe (HAB-PROTOCOL.md §9).
- * Built with the Android NDK for arm64-v8a, pushed to /data/local/tmp
- * by the WebUSB installer. Original JDrive code — not a competitor binary.
+ * Shipped as a static-pie aarch64 musl binary (no linker64), pushed to
+ * /data/local/tmp by the WebUSB installer. Original JDrive code.
+ *   zig cc -target aarch64-linux-musl -static -fPIE -O2 -s -o hab-probe hab-probe.c
  *
  *   open /dev/hab O_RDWR|O_CLOEXEC
  *   mmap(0x12c1000), dump first 64 bytes
  *   for mmid in 201..204:
- *     IOCTL_HAB_VC_OPEN (vcid=0, timeout=10000, flags=0)
+ *     IOCTL_HAB_VC_OPEN (vcid=0, timeout=4000, flags=0)
  *     IOCTL_HAB_RECV (4096-byte buf, 1000 ms)
  *     hex-dump sizebytes + first 128 bytes
  *     IOCTL_HAB_VC_CLOSE
@@ -30,39 +31,16 @@
 #include <time.h>
 #include <sys/wait.h>
 
+#include "hab_abi.h"
+
 #define HAB_PATH "/dev/hab"
 #define OUT_PATH "/data/local/tmp/jdrive-hab-probe.txt"
-#define HAB_IOC_TYPE 0x0A
 #define MMAP_SIZE 0x12c1000u
 #define OPEN_TIMEOUT_MS 4000u
 #define RECV_TIMEOUT_MS 1000u
 #define MMID0 201u
 #define N_CAM 4
 #define RECV_CAP 4096
-
-struct hab_recv {
-    uint64_t data;
-    int32_t vcid;
-    uint32_t sizebytes;
-    uint32_t timeout;
-    uint32_t flags;
-};
-
-struct hab_open {
-    int32_t vcid;
-    uint32_t mmid;
-    uint32_t timeout;
-    uint32_t flags;
-};
-
-struct hab_close {
-    int32_t vcid;
-    uint32_t flags;
-};
-
-#define IOCTL_HAB_RECV _IOWR(HAB_IOC_TYPE, 0x3, struct hab_recv)
-#define IOCTL_HAB_VC_OPEN _IOWR(HAB_IOC_TYPE, 0x4, struct hab_open)
-#define IOCTL_HAB_VC_CLOSE _IOW(HAB_IOC_TYPE, 0x5, struct hab_close)
 
 
 /* v10: every step runs in a forked child with a hard wall-clock limit, output is
@@ -130,7 +108,9 @@ static void stage_open(void) {
 static void stage_mmid(uint32_t mmid) {
     int fd = open(HAB_PATH, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
-        emitf("open FAILED errno=%d (%s)\n", errno, strerror(errno));
+        int e = errno;
+        emitf("open FAILED errno=%d (%s)\n", e, strerror(e));
+        emitf("RESULT mmid=%u class=VC_OPEN_FAILED errno=%d\n", mmid, e);
         _exit(2);
     }
     uint8_t buf[RECV_CAP];
@@ -140,7 +120,10 @@ static void stage_mmid(uint32_t mmid) {
     req.timeout = OPEN_TIMEOUT_MS;
     emit("VC_OPEN...\n");
     if (ioctl(fd, IOCTL_HAB_VC_OPEN, &req) < 0) {
-        emitf("VC_OPEN failed errno=%d (%s)\n", errno, strerror(errno));
+        int e = errno;
+        const char* cls = (e == 19) ? "ABSENT" : (e == 16 || e == 110) ? "TRUE_BUSY" : "VC_OPEN_FAILED";
+        emitf("VC_OPEN failed errno=%d (%s)\n", e, strerror(e));
+        emitf("RESULT mmid=%u class=%s errno=%d\n", mmid, cls, e);
         _exit(3);
     }
     emitf("VC_OPEN ok vcid=%d (0x%x)\n", req.vcid, (unsigned)req.vcid);
@@ -153,13 +136,21 @@ static void stage_mmid(uint32_t mmid) {
     rec.timeout = RECV_TIMEOUT_MS;
     emit("RECV...\n");
     if (ioctl(fd, IOCTL_HAB_RECV, &rec) < 0) {
-        emitf("RECV failed errno=%d (%s) sizebytes=%u\n", errno, strerror(errno), rec.sizebytes);
+        int e = errno;
+        emitf("RECV failed errno=%d (%s) sizebytes=%u\n", e, strerror(e), rec.sizebytes);
+        emitf("RESULT mmid=%u class=OPEN_OK_NO_FRAMES vcid=0x%x recv_errno=%d\n",
+              mmid, (unsigned)req.vcid, e);
     } else {
         unsigned n = rec.sizebytes;
         if (n > RECV_CAP) n = RECV_CAP;
         unsigned show = n > 128 ? 128 : n;
         emitf("RECV ok sizebytes=%u  first %u bytes:\n", rec.sizebytes, show);
         hexdump(buf, show);
+        if (rec.sizebytes > 0)
+            emitf("RESULT mmid=%u class=FRAME vcid=0x%x sizebytes=%u\n", mmid, (unsigned)req.vcid, rec.sizebytes);
+        else
+            emitf("RESULT mmid=%u class=OPEN_OK_NO_FRAMES vcid=0x%x recv_errno=0 sizebytes=0\n",
+                  mmid, (unsigned)req.vcid);
     }
     struct hab_close cl;
     memset(&cl, 0, sizeof(cl));
@@ -192,7 +183,7 @@ static int run_stage(const char* name, uint32_t mmid, int is_open) {
         pid_t r = waitpid(pid, &status, WNOHANG);
         if (r == pid) break;
         if (now_ms() - t0 > STAGE_LIMIT_MS) {
-            emitf("%s: TIMEOUT after %ld ms - killing child %d (channel is probably held by another client, e.g. JConfig :camera)\n",
+            emitf("%s: STAGE_TIMEOUT after %ld ms - killing child %d. Wall-clock kill only: a VC_OPEN success line above means the channel opened and the wait was on RECV; no success line means the open itself did not return.\n",
                   name, now_ms() - t0, (int)pid);
             kill(pid, SIGKILL);
             long k0 = now_ms();
@@ -224,7 +215,7 @@ int main(int argc, char** argv) {
     g_outfd = open(OUT_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0666);
     signal(SIGALRM, on_alarm);
     alarm(GLOBAL_LIMIT_S);
-    emit("JDrive HAB protocol probe v10 (per-stage timeouts)\n");
+    emit("JDrive HAB protocol probe v15 (per-stage timeouts)\n");
     emitf("pid=%d  stage_limit=%d ms  global_limit=%d s\n", (int)getpid(), STAGE_LIMIT_MS, GLOBAL_LIMIT_S);
     emitf("ioctl RECV=0x%08x OPEN=0x%08x CLOSE=0x%08x\n",
           (unsigned)IOCTL_HAB_RECV, (unsigned)IOCTL_HAB_VC_OPEN, (unsigned)IOCTL_HAB_VC_CLOSE);
