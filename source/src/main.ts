@@ -4,6 +4,7 @@ import {
   getWebUsbSupport,
   installApk,
   runHabProtocolProbe,
+  runHabLiveCapture,
   runPostInstall,
   runInstallAndSetup,
   restoreJConfig,
@@ -16,7 +17,9 @@ import {
   type SetupStep,
 } from "./adb-client";
 import { JConfigRecorder, listApps, type AppEntry, type RecorderResult, type RecorderStats } from "./recorder";
+import { liveStatusLine, probeStatusLine } from "./hab-report";
 import { InstallerError, errorMessage } from "./errors";
+import { makeZip, type ZipEntry } from "./zip";
 
 const connectBtn = document.querySelector("#connect-btn") as HTMLButtonElement;
 const disconnectBtn = document.querySelector("#disconnect-btn") as HTMLButtonElement;
@@ -46,6 +49,12 @@ const probeStatus = document.querySelector("#probe-status") as HTMLParagraphElem
 const probeOutput = document.querySelector("#probe-output") as HTMLPreElement;
 const probeStopBtn = document.querySelector("#probe-stop-btn") as HTMLButtonElement;
 const jconfigRestoreBtn = document.querySelector("#jconfig-restore-btn") as HTMLButtonElement;
+const liveBtn = document.querySelector("#live-btn") as HTMLButtonElement;
+const liveStopBtn = document.querySelector("#live-stop-btn") as HTMLButtonElement;
+const liveDownloadBtn = document.querySelector("#live-download-btn") as HTMLButtonElement;
+const liveZipBtn = document.querySelector("#live-zip-btn") as HTMLButtonElement;
+const liveStatus = document.querySelector("#live-status") as HTMLParagraphElement;
+const liveOutput = document.querySelector("#live-output") as HTMLPreElement;
 const shellCmd = document.querySelector("#shell-cmd") as HTMLTextAreaElement;
 const shellRunBtn = document.querySelector("#shell-run-btn") as HTMLButtonElement;
 const shellStatus = document.querySelector("#shell-status") as HTMLParagraphElement;
@@ -78,6 +87,7 @@ const recCapture = document.querySelector("#rec-capture") as HTMLInputElement;
 const recZipBtn = document.querySelector("#rec-zip-btn") as HTMLButtonElement;
 const recTxtBtn = document.querySelector("#rec-txt-btn") as HTMLButtonElement;
 let probeControl: ProbeControl | undefined;
+let liveControl: ProbeControl | undefined;
 
 let session: CarSession | undefined;
 let selectedFile: File | undefined;
@@ -87,7 +97,10 @@ let dumping = false;
 let lastDumpText = "";
 let lastProbeText = "";
 let probing = false;
+let liveRunning = false;
 let shellRunning = false;
+let lastLiveReport = "";
+let lastLiveZip: Blob | undefined;
 const BUNDLED_JDRIVE_URL = "JDrive-0.4.0.apk?v=13";
 const BUNDLED_JDRIVE_NAME = "JDrive-0.4.0.apk";
 const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=13";
@@ -148,7 +161,7 @@ function showOutput(text: string | undefined) {
 }
 
 function setInstallEnabled() {
-  const busy = installing || connecting || dumping || probing || settingUp || recording || shellRunning;
+  const busy = installing || connecting || dumping || probing || liveRunning || settingUp || recording || shellRunning;
   const bundledReady = Boolean(bundledJdrive) && Boolean(bundledAurora);
   const ready = Boolean(session) && bundledReady && !busy;
   installBtn.disabled = !ready;
@@ -157,6 +170,7 @@ function setInstallEnabled() {
   apkInput.disabled = !session || busy;
   dumpBtn.disabled = !session || busy;
   probeBtn.disabled = !session || busy;
+  liveBtn.disabled = !session || busy;
   setupBtn.disabled = !session || busy;
   recStartBtn.disabled = !session || busy;
   recRefreshBtn.disabled = !session || busy;
@@ -222,7 +236,7 @@ async function loadBundledApk(): Promise<void> {
     bundledAurora = aurora;
     bundledJdrive = jdrive;
     fileLabel.textContent = BUNDLED_LABEL;
-    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v14)`;
+    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v15)`;
   } catch (error) {
     fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
     fileMeta.textContent = errorMessage(error);
@@ -546,7 +560,7 @@ customInstallBtn.addEventListener("click", () => {
 
 dumpBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || dumping || installing || connecting) return;
+    if (!session || dumping || installing || connecting || probing || liveRunning || shellRunning) return;
     dumping = true;
     lastDumpText = "";
     dumpDownloadBtn.hidden = true;
@@ -589,7 +603,7 @@ dumpDownloadBtn.addEventListener("click", () => {
 
 probeBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || dumping || installing || connecting || probing || settingUp || shellRunning) return;
+    if (!session || dumping || installing || connecting || probing || liveRunning || settingUp || shellRunning) return;
     probing = true;
     probeControl = { stopRequested: false };
     lastProbeText = "";
@@ -616,20 +630,12 @@ probeBtn.addEventListener("click", () => {
       lastProbeText = text;
       showProbeOutput(text);
       probeOutput.scrollTop = probeOutput.scrollHeight;
-      const opened = /open: ok/i.test(text);
-      const gotRecv = /RECV ok sizebytes=/i.test(text);
-      const timeouts = (text.match(/TIMEOUT after/g) || []).length;
-      setStatus(
-        probeStatus,
-        gotRecv
-          ? "הבדיקה הצליחה וחזרה כותרת פריים מהרכב. הורידו את הקובץ ושלחו אותו."
-          : timeouts > 0
-            ? `הבדיקה הסתיימה (${timeouts} ערוצים נתקעו וסומנו TIMEOUT, זה מידע שימושי). הורידו את הקובץ ושלחו אותו.`
-            : opened
-              ? "נפתח /dev/hab, אבל לא התקבלה כותרת פריים (RECV). הורידו את הקובץ ושלחו אותו."
-              : "הבדיקה הסתיימה. הורידו את הקובץ ושלחו אותו.",
-        gotRecv || opened ? "ok" : "warn",
-      );
+      if (text.includes("===== summary =====")) {
+        const st = probeStatusLine(text);
+        setStatus(probeStatus, st.text, st.kind);
+      } else {
+        setStatus(probeStatus, "הבדיקה הסתיימה לפני הסיכום. אפשר להוריד את מה שנאסף ולשלוח.", "warn");
+      }
     } catch (error) {
       const { text, detail } = friendlyError(error);
       setStatus(probeStatus, text + " — אפשר עדיין להוריד את מה שנאסף.", "err");
@@ -654,10 +660,107 @@ probeStopBtn.addEventListener("click", () => {
 
 jconfigRestoreBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || probing || shellRunning) return;
+    if (!session || probing || liveRunning || shellRunning) return;
     const out = await restoreJConfig(session);
     setStatus(probeStatus, `JConfig: ${out.trim().replace(/\n/g, " · ")}`, "ok");
   })();
+});
+
+function showLiveOutput(text: string | undefined) {
+  if (!text) {
+    liveOutput.hidden = true;
+    liveOutput.textContent = "";
+    return;
+  }
+  liveOutput.hidden = false;
+  liveOutput.textContent = text;
+  liveOutput.scrollTop = liveOutput.scrollHeight;
+}
+
+function liveZipFrom(report: string, binaryLog: string, context: string, logcat: string): Blob {
+  const enc = (name: string, text: string): ZipEntry => ({ name, data: new TextEncoder().encode(text) });
+  const readme = [
+    "JDrive לכידת סשן חי",
+    "report.txt — הדוח המלא, כולל הסיכום בעברית.",
+    "hab-live.txt — פלט כלי ה־HAB (פתיחת ערוץ, ייצוא, RECV, הודעות התחלה).",
+    "context.txt — מה שה־shell הצליח לקרוא (uid, /dev/hab, תהליך, dumpsys).",
+    "logcat.txt — logcat מסונן לזמן הלכידה.",
+    "JConfig לא נעצר. ההודעות המועמדות נשלחו לכל היותר פעם אחת לכל ערוץ.",
+    "",
+  ].join("\n");
+  return makeZip([
+    enc("00-README.txt", readme),
+    enc("report.txt", report),
+    enc("hab-live.txt", binaryLog || "(no binary log)\n"),
+    enc("context.txt", context || "(no context)\n"),
+    enc("logcat.txt", logcat || "(no logcat)\n"),
+  ]);
+}
+
+liveBtn.addEventListener("click", () => {
+  void (async () => {
+    if (!session || dumping || installing || connecting || probing || liveRunning || settingUp || shellRunning || recording) return;
+    liveRunning = true;
+    liveControl = { stopRequested: false };
+    lastLiveReport = "";
+    lastLiveZip = undefined;
+    liveDownloadBtn.hidden = false;
+    liveDownloadBtn.disabled = false;
+    liveZipBtn.hidden = true;
+    liveStopBtn.hidden = false;
+    liveStopBtn.disabled = false;
+    setInstallEnabled();
+    connectBtn.disabled = true;
+    disconnectBtn.disabled = true;
+    showLiveOutput(undefined);
+    setStatus(liveStatus, "מתחילים לכידת סשן חי. השאירו את מצלמות JConfig על המסך. אפשר להוריד את מה שנאסף בכל רגע.", "warn");
+    try {
+      const result = await runHabLiveCapture(session, {
+        onStatus: (message) => setStatus(liveStatus, message, "warn"),
+        onLog: (full) => {
+          lastLiveReport = full;
+          showLiveOutput(full);
+        },
+        control: liveControl,
+      });
+      lastLiveReport = result.report;
+      lastLiveZip = liveZipFrom(result.report, result.binaryLog, result.context, result.logcat);
+      showLiveOutput(result.report);
+      liveZipBtn.hidden = false;
+      const st = liveStatusLine(result.report);
+      setStatus(liveStatus, st.text, st.kind);
+    } catch (error) {
+      const { text, detail } = friendlyError(error);
+      setStatus(liveStatus, text + " — אפשר עדיין להוריד את מה שנאסף.", "err");
+      lastLiveReport += "\n\nERROR: " + (detail ?? (error instanceof InstallerError ? error.message : errorMessage(error))) + "\n";
+      showLiveOutput(lastLiveReport);
+      if (lastLiveReport) {
+        lastLiveZip = liveZipFrom(lastLiveReport, "", "", "");
+        liveZipBtn.hidden = false;
+      }
+    } finally {
+      liveRunning = false;
+      liveStopBtn.hidden = true;
+      liveDownloadBtn.hidden = false;
+      connectBtn.disabled = false;
+      disconnectBtn.disabled = false;
+      setInstallEnabled();
+    }
+  })();
+});
+
+liveStopBtn.addEventListener("click", () => {
+  if (liveControl) liveControl.stopRequested = true;
+  liveStopBtn.disabled = true;
+  setStatus(liveStatus, "עוצרים ומכינים את הדוח להורדה. JConfig לא נעצר.", "warn");
+});
+
+liveDownloadBtn.addEventListener("click", () => {
+  if (lastLiveReport) downloadText(lastLiveReport, "jdrive-hab-live");
+});
+
+liveZipBtn.addEventListener("click", () => {
+  if (lastLiveZip) downloadBlob(lastLiveZip, `jdrive-hab-live-${recStamp()}.zip`);
 });
 
 function showShellOutput(text: string) {
@@ -668,7 +771,7 @@ function showShellOutput(text: string) {
 
 async function runShellCommand() {
   if (!session || shellRunning) return;
-  if (installing || connecting || dumping || probing || settingUp || recording) return;
+  if (installing || connecting || dumping || probing || liveRunning || settingUp || recording) return;
   const cmd = normalizePastedShell(shellCmd.value);
   if (!cmd) {
     setStatus(shellStatus, "הדביקו פקודת shell. קידומת adb shell, אם יש, מוסרת.", "warn");
@@ -893,7 +996,7 @@ function selectedApp(): { pkg: string; label: string } | undefined {
 
 recStartBtn.addEventListener("click", () => {
   void (async () => {
-    if (!session || recording) return;
+    if (!session || recording || probing || liveRunning || shellRunning) return;
     const app = selectedApp();
     if (!app) { setStatus(recStatus, "בחרו אפליקציה ברשימה או הקלידו שם חבילה תקין.", "err"); return; }
     recording = true;

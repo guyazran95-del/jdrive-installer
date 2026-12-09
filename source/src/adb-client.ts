@@ -6,6 +6,7 @@ import {
   AdbDaemonWebUsbDeviceManager,
 } from "@yume-chan/adb-daemon-webusb";
 import type { ReadableStream as TangoReadableStream } from "@yume-chan/stream-extra";
+import { summarizeProbe, liveHebrewSummary } from "./hab-report";
 import {
   InstallerError,
   errorMessage,
@@ -989,15 +990,15 @@ async function pushBytes(
   }
 }
 
-async function loadHabProbeBinary(): Promise<Uint8Array> {
-  const url = new URL(`${HAB_PROBE_ASSET}?v=10`, document.baseURI).href;
+async function loadSiteBinary(name: string): Promise<Uint8Array> {
+  const url = new URL(`${name}?v=15`, document.baseURI).href;
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) {
-    throw new Error(`Failed to fetch ${HAB_PROBE_ASSET}: HTTP ${res.status}`);
+    throw new Error(`Failed to fetch ${name}: HTTP ${res.status}`);
   }
   const bytes = new Uint8Array(await res.arrayBuffer());
   if (bytes.byteLength < 64) {
-    throw new Error(`${HAB_PROBE_ASSET} looks empty or corrupt`);
+    throw new Error(`${name} looks empty or corrupt`);
   }
   return bytes;
 }
@@ -1050,7 +1051,7 @@ export async function runHabProtocolProbe(
 ): Promise<string> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB protocol probe (WebUSB installer v11)",
+    "JDrive HAB protocol probe (WebUSB installer v15)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -1116,7 +1117,7 @@ echo "camera_pid=$(pidof ${JC}:camera 2>/dev/null || echo none)"`,
     }
     emit(camGone
       ? "JConfig :camera is stopped."
-      : "JConfig :camera is STILL alive (protected package). Running the probe anyway: busy channels will show as TIMEOUT, free ones as open.");
+      : "JConfig :camera is STILL alive (protected package). Running the probe anyway. A wall-clock kill is not by itself a busy channel; the summary separates absent, open-without-stream, and a VC_OPEN that itself failed.");
 
     if (stopped()) {
       emit("stopped by user before the probe started");
@@ -1125,7 +1126,7 @@ echo "camera_pid=$(pidof ${JC}:camera 2>/dev/null || echo none)"`,
 
     onStatus?.("דוחפים את כלי הבדיקה לרכב…");
     try {
-      const bytes = await withTimeout(loadHabProbeBinary(), 30000, "fetch hab-probe");
+      const bytes = await withTimeout(loadSiteBinary(HAB_PROBE_ASSET), 30000, "fetch hab-probe");
       await withTimeout(pushBytes(session, HAB_PROBE_REMOTE, bytes, 0o755), 30000, "push hab-probe");
       emit(`pushed hab-probe (${bytes.byteLength} bytes) to ${HAB_PROBE_REMOTE}`);
     } catch (error) {
@@ -1200,17 +1201,7 @@ echo started`,
     if (!finishedNormally && !stopped()) emit("[poll deadline reached; probe may still be running. It is killed in cleanup]");
     lines.length = 0;
     lines.push(...base, lastBody.trimEnd());
-    // Per-MMID summary for quick reading.
-    const summary: string[] = [];
-    for (const mm of [201, 202, 203, 204]) {
-      const sect = lastBody.split(`--- MMID ${mm}`)[1]?.split("--- MMID")[0] ?? "";
-      if (!sect) { summary.push(`MMID ${mm}: not reached`); continue; }
-      if (/TIMEOUT after/.test(sect)) summary.push(`MMID ${mm}: BUSY (VC_OPEN/RECV blocked, timed out)`);
-      else if (/RECV ok/.test(sect)) summary.push(`MMID ${mm}: OPEN + FRAME HEADER OK`);
-      else if (/VC_OPEN ok/.test(sect)) summary.push(`MMID ${mm}: OPEN ok, RECV failed/empty`);
-      else if (/VC_OPEN failed/.test(sect)) summary.push(`MMID ${mm}: VC_OPEN failed (${(sect.match(/VC_OPEN failed errno=\d+ \([^)]*\)/) || [""])[0]})`);
-      else summary.push(`MMID ${mm}: unknown`);
-    }
+    const summary = summarizeProbe(lastBody);
     lines.push("", "===== summary =====", ...summary, `total time: ${Math.round((Date.now() - t0) / 1000)}s`);
     return lines.join("\n") + "\n";
   } catch (error) {
@@ -1228,6 +1219,274 @@ echo started`,
     }
     onLog?.(lines.join("\n"));
   }
+}
+
+const HAB_LIVE_ASSET = "hab-live";
+const HAB_LIVE_REMOTE = "/data/local/tmp/jdhlive";
+const HAB_LIVE_OUT = "/data/local/tmp/jdrive-hab-live.txt";
+const HAB_LIVE_RUN = "/data/local/tmp/jdrive-hab-live-run.txt";
+const HAB_LIVE_LOG = "/data/local/tmp/jdrive-hab-live-logcat.txt";
+const HAB_LIVE_PID = "/data/local/tmp/jdrive-hab-live-logcat.pid";
+
+export interface LiveCaptureResult {
+  report: string;
+  binaryLog: string;
+  context: string;
+  logcat: string;
+}
+
+/**
+ * One-click live HAB capture. Does not stop JConfig.
+ * Pushes hab-live, which opens a second vchan on MMID 201 and 202, exports an
+ * anonymous window, logs RECVs, then (because this action passes --try-start)
+ * sends at most four hypothesis messages per MMID. Shell context and a filtered
+ * logcat are appended. The operator downloads one report.
+ */
+export async function runHabLiveCapture(
+  session: CarSession,
+  opts: {
+    onStatus?: StatusFn;
+    onLog?: (fullText: string) => void;
+    control?: ProbeControl;
+  } = {},
+): Promise<LiveCaptureResult> {
+  const { onStatus, onLog, control } = opts;
+  const lines: string[] = [
+    "JDrive HAB live capture (WebUSB installer v15)",
+    `time: ${new Date().toISOString()}`,
+    `usb: ${session.info.usbName || ""}`,
+    `model: ${session.info.model || ""}`,
+    `manufacturer: ${session.info.manufacturer || ""}`,
+    `serial: ${session.info.serial || ""}`,
+    `product: ${session.info.product || ""}`,
+    `build: ${session.info.buildId || ""}`,
+    "note: JConfig was NOT stopped and RELEASE_CAMERAS was NOT sent.",
+    "note: --try-start is on for this action. At most four hypothesis SENDs per MMID, once each, and only after a quiet listen.",
+    "",
+  ];
+  let binaryLog = "";
+  let context = "";
+  let logcat = "";
+  let report = "";
+  let disconnect: unknown;
+  const emit = (t: string) => { lines.push(t); onLog?.(lines.join("\n")); };
+  const stopped = () => Boolean(control?.stopRequested);
+  const run = async (title: string, script: string, ms = 20000): Promise<string> => {
+    const out = await shellSafe(session, script, ms);
+    emit(`$ ${title}\n${out.trimEnd() || "(no output)"}`);
+    return out;
+  };
+
+  const quickScript = `
+echo "===== id ====="
+id
+echo "shell_uid=$(id -u)"
+echo "===== uname ====="
+uname -a
+echo "===== build ====="
+getprop ro.build.fingerprint 2>/dev/null || true
+getprop ro.build.version.release 2>/dev/null || true
+getprop ro.product.device 2>/dev/null || true
+echo "===== ls -lZ /dev/hab ====="
+ls -lZ /dev/hab 2>&1
+echo "===== tools ====="
+command -v strace >/dev/null 2>&1 && echo STRACE_PRESENT || echo STRACE_NOT_PRESENT
+command -v timeout >/dev/null 2>&1 && echo TIMEOUT_CMD_PRESENT || echo TIMEOUT_CMD_NOT_PRESENT
+echo "===== pids ====="
+echo "camera_pid=$(pidof ${JC}:camera 2>/dev/null || echo none)"
+echo "main_pid=$(pidof ${JC} 2>/dev/null || echo none)"
+echo "stale_jdhab=$(pidof jdhab 2>/dev/null || echo none)"
+ps -A 2>/dev/null | grep -E 'frodrigues|jconfig' || echo "(no jconfig in ps)"
+`.trim();
+
+  const postScript = `
+echo "===== camera process ====="
+p=$(pidof ${JC}:camera 2>/dev/null || true)
+echo "camera_pid_after=\${p:-none}"
+if [ -n "$p" ]; then
+  echo "---- cmdline ----"
+  tr '\\000' ' ' < /proc/$p/cmdline 2>&1; echo
+  echo "---- fd (first 80) ----"
+  ls -l /proc/$p/fd 2>&1 | head -n 80
+  echo "---- maps mentioning hab ----"
+  grep -i hab /proc/$p/maps 2>&1 | head -n 40 || true
+else
+  echo "NO_CAMERA_PROCESS"
+fi
+echo "===== hab sysfs / proc names ====="
+T=""; command -v timeout >/dev/null 2>&1 && T="timeout -s KILL 15"
+$T find /sys/module /sys/class /proc/device-tree -maxdepth 2 -iname '*hab*' 2>/dev/null | head -n 40 || true
+echo "---- readable files (cap) ----"
+$T find /sys -iname '*hab*' -type f 2>/dev/null | head -n 20 | while read -r f; do
+  echo "-- $f"
+  head -c 400 "$f" 2>/dev/null | tr -cd '\\011\\012\\015\\040-\\176'
+  echo
+done
+echo "===== dumpsys media.camera (cap) ====="
+if command -v timeout >/dev/null 2>&1; then
+  timeout -s KILL 20 dumpsys media.camera 2>&1 | head -c 100000
+else
+  dumpsys media.camera 2>&1 | head -c 80000
+fi
+echo
+echo "===== end context ====="
+`.trim();
+
+  try {
+    onStatus?.("בודקים את תהליך המצלמה של JConfig. לא עוצרים אותו…");
+    emit("===== quick context (JConfig left running) =====");
+    const quick = await run("id, /dev/hab, pidof :camera", quickScript, 15000);
+    context = quick;
+    if (/camera_pid=none/.test(quick)) {
+      onStatus?.("תהליך :camera לא רץ. הלכידה ממשיכה, אבל בלי מצלמות על המסך אין מה לראות על הערוץ השני.");
+      emit("NOTE: com.frodrigues.jconfig:camera is not running. Leave the cameras on screen and run this again if this was too early.");
+    } else if (/camera_pid=\d+/.test(quick)) {
+      emit("NOTE: :camera is running. Listening on a second vchan while it streams.");
+    }
+    if (/stale_jdhab=\d+/.test(quick)) {
+      emit("NOTE: jdhab from an earlier Probe is still alive. It could not be killed last time; this capture does not touch it.");
+    }
+
+    if (!stopped()) {
+      onStatus?.("מתחילים logcat ודוחפים את כלי הלכידה…");
+      await run(
+        "start logcat",
+        `rm -f '${q(HAB_LIVE_LOG)}' '${q(HAB_LIVE_PID)}'
+( logcat -v threadtime -b main,system,crash -T 1 > '${q(HAB_LIVE_LOG)}' 2>&1 < /dev/null & echo $! > '${q(HAB_LIVE_PID)}' )
+sleep 1
+echo "logcat_pid=$(cat '${q(HAB_LIVE_PID)}' 2>/dev/null)"
+echo "logcat_bytes=$(wc -c < '${q(HAB_LIVE_LOG)}' 2>/dev/null || echo 0)"`,
+        12000,
+      );
+
+      try {
+        const bytes = await withTimeout(loadSiteBinary(HAB_LIVE_ASSET), 30000, "fetch hab-live");
+        await withTimeout(pushBytes(session, HAB_LIVE_REMOTE, bytes, 0o755), 30000, "push hab-live");
+        emit(`pushed hab-live (${bytes.byteLength} bytes) to ${HAB_LIVE_REMOTE}`);
+      } catch (error) {
+        if (looksLikeDisconnect(error)) throw error;
+        emit(`PUSH FAILED: ${errorMessage(error)}`);
+        emit("capture did not start");
+      }
+
+      if (!lines.some((l) => l.startsWith("PUSH FAILED"))) {
+        onStatus?.("מאזינים לערוץ השני. השאירו את המצלמות על המסך עד שהסטטוס מתחלף.");
+        emit("===== hab-live =====");
+        await run(
+          "launch hab-live --try-start",
+          `chmod 755 '${q(HAB_LIVE_REMOTE)}' 2>&1
+rm -f '${q(HAB_LIVE_OUT)}' '${q(HAB_LIVE_RUN)}'
+for p in $(pidof jdhlive 2>/dev/null); do kill -9 $p 2>/dev/null; done
+T=""
+if timeout -s KILL 5 true 2>/dev/null; then T="timeout -s KILL 120"; fi
+echo "timeout wrapper: [$T]"
+( $T '${q(HAB_LIVE_REMOTE)}' --try-start > '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
+sleep 1
+if ! pidof jdhlive >/dev/null 2>&1 && ! grep -q "HAB live capture v15" '${q(HAB_LIVE_RUN)}' 2>/dev/null; then
+  echo "direct exec did not start (run file: $(head -c 300 '${q(HAB_LIVE_RUN)}' 2>/dev/null)); trying linker64"
+  ( $T /system/bin/linker64 '${q(HAB_LIVE_REMOTE)}' --try-start >> '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
+  sleep 1
+fi
+echo "alive=$(pidof jdhlive >/dev/null 2>&1 && echo yes || echo no)"
+echo started`,
+          15000,
+        );
+
+        const base = lines.slice();
+        const pollStart = Date.now();
+        const deadline = pollStart + 150_000;
+        let failures = 0;
+        let lastBody = "";
+        let polls = 0;
+        const render = (body: string, tail: string) => {
+          lines.length = 0;
+          lines.push(...base, body.trimEnd(), tail);
+          onLog?.(lines.join("\n"));
+        };
+        let finishedNormally = false;
+        while (Date.now() < deadline) {
+          if (stopped()) { render(lastBody, "stopped by user"); break; }
+          polls += 1;
+          const secs = Math.round((Date.now() - pollStart) / 1000);
+          let out = "";
+          try {
+            out = await withTimeout(
+              shellText(session, shArgs(`cat '${q(HAB_LIVE_RUN)}' 2>/dev/null\necho "__ALIVE=$(pidof jdhlive >/dev/null 2>&1 && echo 1 || echo 0)"`)),
+              6000,
+              "poll live",
+            );
+            failures = 0;
+          } catch (error) {
+            if (looksLikeDisconnect(error)) throw error;
+            failures += 1;
+            render(lastBody, `[still running ${secs}s — poll ${polls} failed: ${errorMessage(error)}]`);
+            if (failures >= 6) { emit("ADB stopped answering; giving up polling"); break; }
+            await new Promise((r) => setTimeout(r, 1000));
+            continue;
+          }
+          const alive = /__ALIVE=1/.test(out);
+          const body = out.replace(/__ALIVE=\d\s*$/, "");
+          lastBody = body;
+          if (!alive) { finishedNormally = true; render(body, `[live capture finished after ${secs}s]`); break; }
+          render(body, `[still running ${secs}s, ${body.split("\n").length - 1} output lines]`);
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+        if (!finishedNormally && !stopped()) emit("[poll deadline reached; capture may still be running. It is killed in cleanup]");
+        lines.length = 0;
+        lines.push(...base, lastBody.trimEnd());
+        binaryLog = lastBody;
+      }
+    } else {
+      emit("stopped by user before the capture started");
+    }
+  } catch (error) {
+    emit(`ERROR: ${errorMessage(error)}`);
+    if (looksLikeDisconnect(error)) disconnect = error;
+  } finally {
+    try {
+      emit("===== cleanup (JConfig is not touched) =====");
+      await run(
+        "kill hab-live",
+        `for p in $(pidof jdhlive 2>/dev/null); do kill -9 $p 2>&1; done
+echo "jdhlive alive=$(pidof jdhlive >/dev/null 2>&1 && echo yes || echo no)"`,
+        10000,
+      );
+      if (!disconnect) {
+        if (stopped()) {
+          emit("===== context after =====\n(dumpsys skipped because the operator stopped the capture)");
+        } else {
+          onStatus?.("אוספים dumpsys, קבצי hab, ו־logcat…");
+          const post = await run("proc, sysfs, dumpsys media.camera", postScript, 45000);
+          context = `${context}\n\n${post}`;
+        }
+        logcat = await run(
+          "pull logcat",
+          `echo "===== logcat stream file ====="
+if [ -f '${q(HAB_LIVE_LOG)}' ]; then
+  echo "stream_bytes=$(wc -c < '${q(HAB_LIVE_LOG)}' 2>/dev/null || echo 0)"
+  echo "----- filtered stream -----"
+  grep -iE 'hab|frodrigues|jconfig|NativeCamera|mycar|camera|dvr-' '${q(HAB_LIVE_LOG)}' 2>/dev/null | tail -c 150000 || true
+else
+  echo NO_STREAM_FILE
+fi
+echo
+echo "===== logcat -d snapshot ====="
+logcat -d -t 600 -v threadtime -b main,system,crash 2>/dev/null | grep -iE 'hab|frodrigues|jconfig|NativeCamera|mycar_camera|dvr-' | tail -n 400 || true
+echo "===== end logcat ====="
+if [ -f '${q(HAB_LIVE_PID)}' ]; then kill -9 $(cat '${q(HAB_LIVE_PID)}') 2>/dev/null || true; fi
+echo logcat-stopped`,
+          20000,
+        );
+      }
+    } catch (error) {
+      emit(`cleanup error: ${errorMessage(error)}`);
+    }
+    const body = lines.join("\n");
+    report = `${liveHebrewSummary(body)}\n\n${body}\n`;
+    onLog?.(report);
+  }
+  if (disconnect) throw disconnect;
+  return { report, binaryLog, context, logcat };
 }
 
 // ---------------------------------------------------------------------------
