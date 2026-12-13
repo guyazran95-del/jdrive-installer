@@ -101,11 +101,11 @@ let liveRunning = false;
 let shellRunning = false;
 let lastLiveReport = "";
 let lastLiveZip: Blob | undefined;
-const BUNDLED_JDRIVE_URL = "JDrive-0.4.0.apk?v=13";
-const BUNDLED_JDRIVE_NAME = "JDrive-0.4.0.apk";
-const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=13";
+const BUNDLED_JDRIVE_URL = "JDrive-0.6.1.apk?v=16";
+const BUNDLED_JDRIVE_NAME = "JDrive-0.6.1.apk";
+const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=16";
 const BUNDLED_AURORA_NAME = "Aurora-Store-4.8.5.apk";
-const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.4.0";
+const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.6.1";
 let bundledJdrive: File | undefined;
 let bundledAurora: File | undefined;
 
