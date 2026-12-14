@@ -991,7 +991,7 @@ async function pushBytes(
 }
 
 async function loadSiteBinary(name: string): Promise<Uint8Array> {
-  const url = new URL(`${name}?v=16`, document.baseURI).href;
+  const url = new URL(`${name}?v=17`, document.baseURI).href;
   const res = await fetch(url, { cache: "no-store" });
   if (!res.ok) {
     throw new Error(`Failed to fetch ${name}: HTTP ${res.status}`);
@@ -1051,7 +1051,7 @@ export async function runHabProtocolProbe(
 ): Promise<string> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB protocol probe (WebUSB installer v16)",
+    "JDrive HAB protocol probe (WebUSB installer v17)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -1241,6 +1241,8 @@ export interface LiveCaptureResult {
  * anonymous window, and listens. With --try-start it sends u32 1, parses a
  * control reply, tries IMPORT, then sends the follow-up hypotheses once each
  * on the same vchan or on one fresh VC_OPEN if that vchan died.
+ * After that, an EXPORT handshake on MMID 201 then 202 advertises fresh export
+ * ids and polls those buffers, capped at 60s.
  * Shell context and a filtered logcat are appended. The operator downloads one report.
  */
 export async function runHabLiveCapture(
@@ -1253,7 +1255,7 @@ export async function runHabLiveCapture(
 ): Promise<LiveCaptureResult> {
   const { onStatus, onLog, control } = opts;
   const lines: string[] = [
-    "JDrive HAB live capture (WebUSB installer v16)",
+    "JDrive HAB live capture (WebUSB installer v17)",
     `time: ${new Date().toISOString()}`,
     `usb: ${session.info.usbName || ""}`,
     `model: ${session.info.model || ""}`,
@@ -1262,7 +1264,7 @@ export async function runHabLiveCapture(
     `product: ${session.info.product || ""}`,
     `build: ${session.info.buildId || ""}`,
     "note: JConfig was NOT stopped and RELEASE_CAMERAS was NOT sent.",
-    "note: --try-start is on. After SEND u32 1, a control reply is parsed and IMPORT is attempted before follow-up SENDs. A reply does not close the vchan. If the vchan dies, follow-ups run on one fresh VC_OPEN.",
+    "note: --try-start is on. v16 sequence first (SEND u32 1, parse the control reply, IMPORT, follow-ups, re-OPEN on ENODEV). Then EXPORT handshake on MMID 201 and 202, capped at 60s.",
     "",
   ];
   let binaryLog = "";
@@ -1383,12 +1385,12 @@ echo "camera_pid_arg=\${CP:-none}"
 ARGS="--try-start"
 if [ -n "$CP" ]; then ARGS="--try-start --camera-pid=$CP"; fi
 T=""
-if timeout -s KILL 5 true 2>/dev/null; then T="timeout -s KILL 120"; fi
+if timeout -s KILL 5 true 2>/dev/null; then T="timeout -s KILL 210"; fi
 echo "timeout wrapper: [$T]"
 echo "args: $ARGS"
 ( $T '${q(HAB_LIVE_REMOTE)}' $ARGS > '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
 sleep 1
-if ! pidof jdhlive >/dev/null 2>&1 && ! grep -q "HAB live capture v16" '${q(HAB_LIVE_RUN)}' 2>/dev/null; then
+if ! pidof jdhlive >/dev/null 2>&1 && ! grep -q "HAB live capture v17" '${q(HAB_LIVE_RUN)}' 2>/dev/null; then
   echo "direct exec did not start (run file: $(head -c 300 '${q(HAB_LIVE_RUN)}' 2>/dev/null)); trying linker64"
   ( $T /system/bin/linker64 '${q(HAB_LIVE_REMOTE)}' $ARGS >> '${q(HAB_LIVE_RUN)}' 2>&1 < /dev/null & )
   sleep 1
@@ -1400,7 +1402,7 @@ echo started`,
 
         const base = lines.slice();
         const pollStart = Date.now();
-        const deadline = pollStart + 150_000;
+        const deadline = pollStart + 240_000;
         let failures = 0;
         let lastBody = "";
         let polls = 0;
@@ -1544,7 +1546,7 @@ export function freshSetupSteps(): SetupStep[] {
 export function freshFullSteps(): SetupStep[] {
   return [
     { id: "aurora", title: "התקנת Aurora Store 4.8.5", state: "pending", detail: "" },
-    { id: "jdrive-apk", title: "התקנת JDrive 0.4.0", state: "pending", detail: "" },
+    { id: "jdrive-apk", title: "התקנת JDrive 0.6.2", state: "pending", detail: "" },
     ...freshSetupSteps(),
   ];
 }

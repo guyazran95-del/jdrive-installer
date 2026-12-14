@@ -53,6 +53,7 @@ const liveBtn = document.querySelector("#live-btn") as HTMLButtonElement;
 const liveStopBtn = document.querySelector("#live-stop-btn") as HTMLButtonElement;
 const liveDownloadBtn = document.querySelector("#live-download-btn") as HTMLButtonElement;
 const liveZipBtn = document.querySelector("#live-zip-btn") as HTMLButtonElement;
+const liveCopyBtn = document.querySelector("#live-copy-btn") as HTMLButtonElement;
 const liveStatus = document.querySelector("#live-status") as HTMLParagraphElement;
 const liveOutput = document.querySelector("#live-output") as HTMLPreElement;
 const shellCmd = document.querySelector("#shell-cmd") as HTMLTextAreaElement;
@@ -101,11 +102,11 @@ let liveRunning = false;
 let shellRunning = false;
 let lastLiveReport = "";
 let lastLiveZip: Blob | undefined;
-const BUNDLED_JDRIVE_URL = "JDrive-0.6.1.apk?v=16";
-const BUNDLED_JDRIVE_NAME = "JDrive-0.6.1.apk";
-const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=16";
+const BUNDLED_JDRIVE_URL = "JDrive-0.6.2.apk?v=17";
+const BUNDLED_JDRIVE_NAME = "JDrive-0.6.2.apk";
+const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=17";
 const BUNDLED_AURORA_NAME = "Aurora-Store-4.8.5.apk";
-const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.6.1";
+const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.6.2";
 let bundledJdrive: File | undefined;
 let bundledAurora: File | undefined;
 
@@ -236,7 +237,7 @@ async function loadBundledApk(): Promise<void> {
     bundledAurora = aurora;
     bundledJdrive = jdrive;
     fileLabel.textContent = BUNDLED_LABEL;
-    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v16)`;
+    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v17)`;
   } catch (error) {
     fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
     fileMeta.textContent = errorMessage(error);
@@ -682,10 +683,10 @@ function liveZipFrom(report: string, binaryLog: string, context: string, logcat:
   const readme = [
     "JDrive לכידת סשן חי",
     "report.txt — הדוח המלא, כולל הסיכום בעברית.",
-    "hab-live.txt — פלט כלי ה־HAB (פתיחת ערוץ, ייצוא, הודעת בקרה, ייבוא, הודעות המשך).",
+    "hab-live.txt — פלט כלי ה־HAB (פתיחת ערוץ, הודעת בקרה, ייבוא, ואז שלב EXPORT).",
     "context.txt — מה שה־shell הצליח לקרוא (uid, /dev/hab, תהליך, dumpsys).",
     "logcat.txt — logcat מסונן לזמן הלכידה.",
-    "JConfig לא נעצר. אחרי הודעת ההתחלה מפענחים תשובה, מנסים ייבוא, וממשיכים להודעות ההמשך פעם אחת לכל ערוץ.",
+    "JConfig לא נעצר. אחרי רצף v16 רץ שלב EXPORT: פרסום מזהי ייצוא ובדיקה אם נכתבו פריימים לחלון.",
     "",
   ].join("\n");
   return makeZip([
@@ -706,6 +707,8 @@ liveBtn.addEventListener("click", () => {
     lastLiveZip = undefined;
     liveDownloadBtn.hidden = false;
     liveDownloadBtn.disabled = false;
+    liveCopyBtn.hidden = false;
+    liveCopyBtn.disabled = false;
     liveZipBtn.hidden = true;
     liveStopBtn.hidden = false;
     liveStopBtn.disabled = false;
@@ -727,6 +730,7 @@ liveBtn.addEventListener("click", () => {
       lastLiveZip = liveZipFrom(result.report, result.binaryLog, result.context, result.logcat);
       showLiveOutput(result.report);
       liveZipBtn.hidden = false;
+      liveCopyBtn.hidden = false;
       const st = liveStatusLine(result.report);
       setStatus(liveStatus, st.text, st.kind);
     } catch (error) {
@@ -737,11 +741,13 @@ liveBtn.addEventListener("click", () => {
       if (lastLiveReport) {
         lastLiveZip = liveZipFrom(lastLiveReport, "", "", "");
         liveZipBtn.hidden = false;
+        liveCopyBtn.hidden = false;
       }
     } finally {
       liveRunning = false;
       liveStopBtn.hidden = true;
       liveDownloadBtn.hidden = false;
+      liveCopyBtn.hidden = false;
       connectBtn.disabled = false;
       disconnectBtn.disabled = false;
       setInstallEnabled();
@@ -761,6 +767,17 @@ liveDownloadBtn.addEventListener("click", () => {
 
 liveZipBtn.addEventListener("click", () => {
   if (lastLiveZip) downloadBlob(lastLiveZip, `jdrive-hab-live-${recStamp()}.zip`);
+});
+
+liveCopyBtn.addEventListener("click", () => {
+  if (!lastLiveReport) return;
+  const done = () => setStatus(liveStatus, "הדוח הועתק. אפשר להדביק אותו ולשלוח.", "ok");
+  const fail = () => setStatus(liveStatus, "ההעתקה נכשלה. השתמשו בהורדת הדוח.", "warn");
+  if (navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(lastLiveReport).then(done, fail);
+    return;
+  }
+  fail();
 });
 
 function showShellOutput(text: string) {

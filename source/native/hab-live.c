@@ -45,7 +45,8 @@
 #define RECV_CAP 8192u
 #define SHOW_CAP 192u
 #define MMID_LIMIT_MS 50000
-#define GLOBAL_LIMIT_S 130
+#define GLOBAL_LIMIT_S 210
+#define EXPORT_PHASE_MS 60000
 #define MAP_CAP (32u * 1024u * 1024u)
 /* Public HABMM_EXPIMP_FLAGS_FD. Hypothesis: later drivers return a dma-buf fd in kva. */
 #define HAB_FLAG_FD 0x00010000u
@@ -55,6 +56,7 @@ _Static_assert(sizeof(struct hab_import) == 32, "IMPORT struct must be 32 bytes 
 _Static_assert(sizeof(struct hab_recv) == 24, "RECV struct must be 24 bytes");
 _Static_assert(sizeof(struct hab_open) == 16, "OPEN struct must be 16 bytes");
 _Static_assert(sizeof(struct hab_send) == 24, "SEND struct padding");
+_Static_assert(sizeof(struct hab_unexport) == 12, "UNEXPORT struct must be 12 bytes (ioctl 0x400c0a08)");
 _Static_assert(MMAP_SIZE == HDR_PAGE + FRAME_SLOTS * FRAME_BYTES, "window is 1 header page + 8 frames");
 
 static int g_outfd = -1;
@@ -1112,6 +1114,324 @@ static void launch_mmid(uint32_t mmid) {
     }
 }
 
+/* EXPORT handshake sizes. Hypotheses, page-aligned:
+ * 0x407000 = 0x407 pages, the duplicated word in the T26 control reply.
+ *   1920x720 NV12 is the guess attached to that page count; the raw
+ *   NV12 length 1920*720*3/2 is 0x1FA400, which fits inside 0x407000.
+ * 0x12c1000 = the v16 window.
+ * 0x1fa4000 = third candidate (0x1fa4 pages).
+ */
+static const uint32_t EXPORT_SIZES[] = { 0x407000u, 0x12c1000u, 0x1fa4000u };
+static const char* ADV_NAMES[] = {
+    "type1-32", "type2-32", "type3-32", "type4-32", "cmd1-8", "cmd2-8",
+};
+
+struct exp_sum {
+    int filled;
+    int saw_reply;
+    char variant[24];
+    uint32_t size;
+    uint32_t exportid;
+    unsigned reply_n;
+    uint8_t reply[32];
+};
+
+static int export_deadline(long t0) {
+    return now_ms() - t0 >= (EXPORT_PHASE_MS - 4000);
+}
+
+static void build_adv(const char* name, uint32_t exportid, uint8_t* raw, unsigned* n) {
+    memset(raw, 0, 32);
+    if (name[0] == 't') {
+        unsigned type = (unsigned)(name[4] - '0');
+        put_u32(raw + 0, 0x18);
+        put_u32(raw + 4, type);
+        put_u32(raw + 8, exportid);
+        put_u32(raw + 12, (uint32_t)getpid());
+        put_u32(raw + 16, 0x407);
+        put_u32(raw + 20, 0x407);
+        *n = 32;
+        return;
+    }
+    put_u32(raw + 0, name[3] == '1' ? 1u : 2u);
+    put_u32(raw + 4, exportid);
+    *n = 8;
+}
+
+static void* alloc_zeroed(uint32_t size) {
+    void* p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    volatile uint8_t* b;
+    uint32_t off;
+    if (p == MAP_FAILED) return NULL;
+    b = (volatile uint8_t*)p;
+    for (off = 0; off < size; off += 4096) b[off] = 0;
+    return p;
+}
+
+static void scan_window(const volatile uint8_t* p, uint32_t size, uint32_t* nz, uint32_t* sum) {
+    uint32_t i, s = 0, c = 0;
+    for (i = 0; i < size; i++) {
+        uint8_t b = p[i];
+        s += b;
+        if (b) c++;
+    }
+    *nz = c;
+    *sum = s;
+}
+
+static void hex_compact(const uint8_t* p, unsigned n, char* out, unsigned cap) {
+    unsigned i, pos = 0;
+    if (!cap) return;
+    out[0] = 0;
+    if (n > 32) n = 32;
+    for (i = 0; i < n && pos + 3 < cap; i++)
+        pos += (unsigned)snprintf(out + pos, cap - pos, "%02x", p[i]);
+}
+
+static void hex_spaced(const uint8_t* p, unsigned n, char* out, unsigned cap) {
+    unsigned i, pos = 0;
+    if (!cap) return;
+    out[0] = 0;
+    if (n > 32) n = 32;
+    for (i = 0; i < n && pos + 4 < cap; i++)
+        pos += (unsigned)snprintf(out + pos, cap - pos, "%s%02x", i ? " " : "", p[i]);
+}
+
+static int export_open(int fd, uint32_t mmid, uint32_t* vcid) {
+    struct hab_open req;
+    int rc;
+    memset(&req, 0, sizeof(req));
+    req.mmid = mmid;
+    req.timeout = OPEN_TIMEOUT_MS;
+    emitf("EXPORT VC_OPEN mmid=%u...\n", mmid);
+    rc = ioctl_timed(fd, IOCTL_HAB_VC_OPEN, &req, 6);
+    if (rc < 0) {
+        int e = errno;
+        emitf("EXPORT VC_OPEN failed errno=%d (%s)\n", e, strerror(e));
+        return e ? e : EIO;
+    }
+    *vcid = (uint32_t)req.vcid;
+    emitf("EXPORT VC_OPEN ok vcid=%d (0x%x)\n", req.vcid, (unsigned)req.vcid);
+    return 0;
+}
+
+static void export_close(int fd, uint32_t vcid) {
+    struct hab_close cl;
+    memset(&cl, 0, sizeof(cl));
+    cl.vcid = (int32_t)vcid;
+    emit("EXPORT VC_CLOSE...\n");
+    if (ioctl_timed(fd, IOCTL_HAB_VC_CLOSE, &cl, 2) < 0)
+        emitf("EXPORT VC_CLOSE failed errno=%d (%s)\n", errno, strerror(errno));
+    else
+        emit("EXPORT VC_CLOSE issued\n");
+}
+
+static void export_unexport(int fd, uint32_t vcid, uint32_t exportid) {
+    struct hab_unexport u;
+    memset(&u, 0, sizeof(u));
+    u.vcid = (int32_t)vcid;
+    u.exportid = exportid;
+    emitf("UNEXPORT exportid=%u ioctl=0x%08x...\n", exportid, (unsigned)IOCTL_HAB_VC_UNEXPORT);
+    if (ioctl_timed(fd, IOCTL_HAB_VC_UNEXPORT, &u, 2) < 0)
+        emitf("UNEXPORT failed errno=%d (%s)\n", errno, strerror(errno));
+    else
+        emit("UNEXPORT ok\n");
+}
+
+static int export_grant(int fd, uint32_t vcid, void* map, uint32_t size, uint32_t* exportid) {
+    struct hab_export ex;
+    int rc;
+    memset(&ex, 0, sizeof(ex));
+    ex.buffer = (uint64_t)(uintptr_t)map;
+    ex.vcid = (int32_t)vcid;
+    ex.sizebytes = size;
+    ex.flags = 0;
+    emitf("EXPORT size=0x%x...\n", size);
+    rc = ioctl_timed(fd, IOCTL_HAB_VC_EXPORT, &ex, 4);
+    if (rc < 0) {
+        int e = errno;
+        emitf("EXPORT failed errno=%d (%s)\n", e, strerror(e));
+        return e ? e : EIO;
+    }
+    *exportid = ex.exportid;
+    emitf("EXPORT ok exportid=%u (0x%x) size=0x%x\n", ex.exportid, ex.exportid, size);
+    return 0;
+}
+
+/* 1 = buffer gained bytes. Stops early on the first nonzero sample. */
+static int poll_export(volatile uint8_t* map, uint32_t size, long t0) {
+    int tick;
+    for (tick = 0; tick < 8; tick++) {
+        uint32_t nz = 0, sum = 0;
+        if (export_deadline(t0)) {
+            emit("EXPORT poll stopped: phase cap\n");
+            return 0;
+        }
+        scan_window(map, size, &nz, &sum);
+        emitf("EXPORT poll tick=%d ms=%d nonzero=%u checksum=0x%x\n", tick, tick * 250, nz, sum);
+        if (tick == 0 || nz) {
+            emit("EXPORT window first 64:\n");
+            hexdump((const uint8_t*)map, 64);
+        }
+        if (nz) {
+            emit("EXPORT window became non-zero. Stopping this poll.\n");
+            return 1;
+        }
+        if (tick + 1 < 8) usleep(250000);
+    }
+    return 0;
+}
+
+static void note_reply(struct exp_sum* sum, const char* variant, uint32_t size, uint32_t exportid,
+                       const uint8_t* msg, unsigned n, int filled_now) {
+    unsigned keep = n > sizeof(sum->reply) ? (unsigned)sizeof(sum->reply) : n;
+    if (filled_now && !sum->filled) {
+        sum->filled = 1;
+        snprintf(sum->variant, sizeof(sum->variant), "%s", variant);
+        sum->size = size;
+        sum->exportid = exportid;
+        sum->reply_n = keep;
+        if (keep) memcpy(sum->reply, msg, keep);
+        return;
+    }
+    if (!sum->filled && !sum->saw_reply && n > 0) {
+        sum->saw_reply = 1;
+        snprintf(sum->variant, sizeof(sum->variant), "%s", variant);
+        sum->size = size;
+        sum->exportid = exportid;
+        sum->reply_n = keep;
+        memcpy(sum->reply, msg, keep);
+    }
+}
+
+static void emit_export_summary(uint32_t mmid, const struct exp_sum* sum) {
+    char compact[80];
+    char spaced[160];
+    const char* variant = sum->variant[0] ? sum->variant : "none";
+    hex_compact(sum->reply, sum->reply_n, compact, sizeof(compact));
+    hex_spaced(sum->reply, sum->reply_n, spaced, sizeof(spaced));
+    emitf("LIVE_EXPORT mmid=%u filled=%d variant=%s size=0x%x exportid=%u reply_bytes=%u reply=%s\n",
+          mmid, sum->filled, variant, sum->size, sum->exportid, sum->reply_n,
+          sum->reply_n ? compact : "none");
+    if (sum->filled) {
+        emitf("EXPORT MMID %u: התמלא · %s · size=0x%x · exportid=%u · תשובה=%s\n",
+              mmid, variant, sum->size, sum->exportid, sum->reply_n ? spaced : "none");
+    } else if (sum->saw_reply) {
+        emitf("EXPORT MMID %u: נשאר ריק · תשובה על %s · %s\n", mmid, variant, spaced);
+    } else {
+        emitf("EXPORT MMID %u: נשאר ריק\n", mmid);
+    }
+}
+
+static void run_export_mmid(uint32_t mmid, long t0) {
+    struct exp_sum sum;
+    int fd;
+    unsigned si, vi;
+    int open_timeouts = 0;
+    memset(&sum, 0, sizeof(sum));
+    emitf("--- EXPORT MMID %u ---\n", mmid);
+    fd = open(HAB_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) {
+        emitf("EXPORT open FAILED errno=%d (%s)\n", errno, strerror(errno));
+        emit_export_summary(mmid, &sum);
+        return;
+    }
+    for (si = 0; si < sizeof(EXPORT_SIZES) / sizeof(EXPORT_SIZES[0]) && !sum.filled; si++) {
+        uint32_t size = EXPORT_SIZES[si];
+        for (vi = 0; vi < sizeof(ADV_NAMES) / sizeof(ADV_NAMES[0]) && !sum.filled; vi++) {
+            uint32_t vcid = 0, exportid = 0;
+            void* map = NULL;
+            int oe, ge;
+            uint8_t raw[32];
+            unsigned nlen = 0;
+            const char* variant = ADV_NAMES[vi];
+            if (export_deadline(t0)) {
+                emit("EXPORT phase cap reached. Stopping further attempts.\n");
+                emit_export_summary(mmid, &sum);
+                close(fd);
+                return;
+            }
+            oe = export_open(fd, mmid, &vcid);
+            if (oe != 0) {
+                if (oe == EINTR || oe == ETIMEDOUT) {
+                    open_timeouts++;
+                    if (open_timeouts >= 2) {
+                        emit("EXPORT VC_OPEN timed out twice. Skipping the rest of this MMID.\n");
+                        emit_export_summary(mmid, &sum);
+                        close(fd);
+                        return;
+                    }
+                }
+                emitf("EXPORT VC_OPEN errno=%d. Next attempt re-OPENs.\n", oe);
+                continue;
+            }
+            map = alloc_zeroed(size);
+            if (!map) {
+                emitf("EXPORT anon mmap 0x%x FAILED errno=%d (%s)\n", size, errno, strerror(errno));
+                export_close(fd, vcid);
+                continue;
+            }
+            ge = export_grant(fd, vcid, map, size, &exportid);
+            if (ge == ENODEV) {
+                emit("EXPORT returned ENODEV. Closing. Next attempt re-OPENs.\n");
+                munmap(map, size);
+                export_close(fd, vcid);
+                continue;
+            }
+            if (ge != 0) {
+                munmap(map, size);
+                export_close(fd, vcid);
+                continue;
+            }
+            build_adv(variant, exportid, raw, &nlen);
+            if (send_bytes(fd, (int32_t)vcid, variant, raw, nlen) < 0) {
+                int se = errno;
+                emitf("EXPORT SEND %s errno=%d\n", variant, se);
+                export_unexport(fd, vcid, exportid);
+                export_close(fd, vcid);
+                munmap(map, size);
+                if (errno_dead(se)) {
+                    emit("EXPORT SEND saw a dead vchan. Next attempt re-OPENs.\n");
+                }
+                continue;
+            }
+            {
+                uint8_t msg[256];
+                unsigned msg_n = 0;
+                int changed = 0;
+                int rn = do_recv(fd, (int32_t)vcid, 0, 500 + (int)vi,
+                                 NULL, &changed, 500, 1, 0, msg, sizeof(msg), &msg_n);
+                int filled = 0;
+                if (rn > 0) note_reply(&sum, variant, size, exportid, msg, msg_n, 0);
+                else if (rn < 0) emitf("EXPORT RECV errno=%d\n", -rn);
+                if (!(rn < 0 && errno_dead(-rn)))
+                    filled = poll_export((volatile uint8_t*)map, size, t0);
+                if (filled) note_reply(&sum, variant, size, exportid, msg, msg_n, 1);
+                export_unexport(fd, vcid, exportid);
+                export_close(fd, vcid);
+                munmap(map, size);
+            }
+        }
+    }
+    emit_export_summary(mmid, &sum);
+    close(fd);
+}
+
+static void run_export_phase(void) {
+    long t0 = now_ms();
+    emit("===== EXPORT handshake phase =====\n");
+    emit("Runs after the v16 sequence. MMID 201 then 202. 203/204 stay closed (ENODEV on T26).\n");
+    emit("Each attempt: fresh VC_OPEN, EXPORT one anonymous buffer, one advertise SEND, RECV ~500ms, poll the buffer up to 2s, UNEXPORT, VC_CLOSE.\n");
+    emit("Advertise hypothesis, modelled on the 32-byte reply: u32 0x18, type, exportid, pid, 0x407, 0x407, 0, 0 with type 1..4. Also 8-byte u32 cmd=1 or 2 plus exportid.\n");
+    emitf("sizes: 0x%x 0x%x 0x%x. phase cap %d ms. UNEXPORT ioctl 0x%08x.\n",
+          EXPORT_SIZES[0], EXPORT_SIZES[1], EXPORT_SIZES[2], EXPORT_PHASE_MS,
+          (unsigned)IOCTL_HAB_VC_UNEXPORT);
+    run_export_mmid(201, t0);
+    if (!export_deadline(t0)) run_export_mmid(202, t0);
+    else emit("EXPORT phase cap reached before MMID 202.\n");
+    emit("EXPORT phase done\n");
+}
+
 static int selftest(void) {
     static const uint8_t msg[32] = {
         0x18, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00,
@@ -1148,6 +1468,32 @@ static int selftest(void) {
     if ((unsigned)IOCTL_HAB_VC_IMPORT != 0xc0200a07u) {
         emitf("SELFTEST fail import ioctl 0x%x\n", (unsigned)IOCTL_HAB_VC_IMPORT);
         return 5;
+    }
+    if ((unsigned)IOCTL_HAB_VC_UNEXPORT != 0x400c0a08u) {
+        emitf("SELFTEST fail unexport ioctl 0x%x\n", (unsigned)IOCTL_HAB_VC_UNEXPORT);
+        return 10;
+    }
+    {
+        uint8_t raw[32];
+        unsigned nlen = 0;
+        build_adv("type3-32", 0x19, raw, &nlen);
+        if (nlen != 32 || read_u32(raw) != 0x18 || read_u32(raw + 4) != 3
+            || read_u32(raw + 8) != 0x19 || read_u32(raw + 12) != (uint32_t)getpid()
+            || read_u32(raw + 16) != 0x407 || read_u32(raw + 20) != 0x407
+            || read_u32(raw + 24) != 0 || read_u32(raw + 28) != 0) {
+            emit("SELFTEST fail advertise type3\n");
+            return 11;
+        }
+        build_adv("cmd1-8", 0x19, raw, &nlen);
+        if (nlen != 8 || read_u32(raw) != 1 || read_u32(raw + 4) != 0x19) {
+            emit("SELFTEST fail advertise cmd1\n");
+            return 12;
+        }
+        build_adv("cmd2-8", 7, raw, &nlen);
+        if (nlen != 8 || read_u32(raw) != 2 || read_u32(raw + 4) != 7) {
+            emit("SELFTEST fail advertise cmd2\n");
+            return 13;
+        }
     }
     buf = (uint8_t*)calloc(1, 64);
     if (!buf) return 9;
@@ -1204,7 +1550,7 @@ int main(int argc, char** argv) {
     sigaction(SIGALRM, &sa, NULL);
     alarm(GLOBAL_LIMIT_S);
 
-    emit("JDrive HAB live capture v16\n");
+    emit("JDrive HAB live capture v17\n");
     emitf("pid=%d try_start=%d camera_pid_arg=%u mmid_limit=%d ms global_limit=%d s\n",
           (int)getpid(), g_try_start, g_camera_pid, MMID_LIMIT_MS, GLOBAL_LIMIT_S);
     emit("does not stop other clients. second vchan on MMID 201 and 202 only (203/204 are left to the Probe).\n");
@@ -1222,12 +1568,33 @@ int main(int argc, char** argv) {
         emit("  3. follow-ups on the same vchan if it is still open, otherwise once on a fresh VC_OPEN:\n");
         emit("     export-id-le; cmd1-exportid-size u32 1, u32 exportid, u32 0x12c1000; cmd1-geometry u32 1, u32 1280, u32 960, u32 2560\n");
         emit("A control reply does not end the sequence and does not close the vchan by itself.\n");
+        emit("Then an EXPORT handshake phase: fresh open, export 0x407000 / 0x12c1000 / 0x1fa4000, advertise each id, poll the buffer, UNEXPORT and VC_CLOSE. Cap 60s.\n");
     } else {
-        emit("passive listen only. --try-start was not passed, so no SEND will be issued.\n");
+        emit("passive listen only. --try-start was not passed, so no SEND will be issued and the EXPORT phase is skipped.\n");
     }
 
     launch_mmid(201);
     launch_mmid(202);
+    if (g_try_start) {
+        int status = 0;
+        long t0 = now_ms();
+        pid_t pid = fork();
+        g_child = pid;
+        if (pid < 0) {
+            emitf("EXPORT phase fork failed errno=%d\n", errno);
+        } else if (pid == 0) {
+            arm_step_signals();
+            run_export_phase();
+            _exit(0);
+        } else {
+            int wr = wait_limited(pid, EXPORT_PHASE_MS, &status);
+            g_child = 0;
+            if (wr == 1) emitf("EXPORT phase: STAGE_TIMEOUT after %ld ms\n", now_ms() - t0);
+            else if (wr == 2) emitf("EXPORT phase: child %d stuck after SIGKILL\n", (int)pid);
+            else if (WIFEXITED(status)) emitf("EXPORT phase exit=%d in %ld ms\n", WEXITSTATUS(status), now_ms() - t0);
+            else if (WIFSIGNALED(status)) emitf("EXPORT phase signal=%d in %ld ms\n", WTERMSIG(status), now_ms() - t0);
+        }
+    }
     emit("done\n");
     if (g_outfd >= 0) close(g_outfd);
     return 0;

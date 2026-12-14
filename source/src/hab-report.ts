@@ -290,6 +290,52 @@ function liveReopened(log: string): boolean {
   return /LIVE_RESULT[^\n]*\breopened=1\b/.test(log);
 }
 
+export interface LiveExport {
+  mmid: number;
+  filled: boolean;
+  variant: string;
+  size: string;
+  exportid: string;
+  replyBytes: number;
+  reply: string;
+}
+
+const LIVE_EXPORT_RE =
+  /LIVE_EXPORT mmid=(\d+) filled=(\d+) variant=(\S+) size=(\S+) exportid=(\S+) reply_bytes=(\d+) reply=(\S+)/g;
+
+export function parseLiveExports(log: string): LiveExport[] {
+  const out: LiveExport[] = [];
+  for (const m of log.matchAll(LIVE_EXPORT_RE)) {
+    out.push({
+      mmid: Number(m[1]),
+      filled: m[2] === "1",
+      variant: m[3],
+      size: m[4],
+      exportid: m[5],
+      replyBytes: Number(m[6]),
+      reply: m[7],
+    });
+  }
+  return out;
+}
+
+function spacedHex(compact: string): string {
+  if (!compact || compact === "none") return "";
+  return compact.replace(/(..)/g, "$1 ").trim();
+}
+
+function exportHebrew(item: LiveExport): string {
+  const reply = item.replyBytes > 0 ? spacedHex(item.reply) : "";
+  if (item.filled) {
+    const tail = reply ? ` · תשובה=${reply}` : "";
+    return `EXPORT MMID ${item.mmid}: התמלא · ${item.variant} · size=${item.size} · exportid=${item.exportid}${tail}`;
+  }
+  if (item.replyBytes > 0 && item.variant !== "none") {
+    return `EXPORT MMID ${item.mmid}: נשאר ריק · תשובה על ${item.variant} · ${reply}`;
+  }
+  return `EXPORT MMID ${item.mmid}: נשאר ריק`;
+}
+
 function liveFollowupText(log: string): string {
   const names = [...log.matchAll(/LIVE_RESULT[^\n]*\bfollowups=(\S+)/g)]
     .map((m) => m[1])
@@ -303,6 +349,7 @@ export function liveStatusLine(log: string): LiveStatusLine {
   const rows = parseLiveResults(log);
   const ctrls = parseLiveCtrls(log);
   const imports = parseLiveImports(log);
+  const exports = parseLiveExports(log);
   const cam = cameraUp
     ? "מצלמת JConfig רצה בזמן הלכידה."
     : "תהליך המצלמה של JConfig לא רץ — כדאי לחזור על הלכידה כשהמצלמות על המסך.";
@@ -331,12 +378,15 @@ export function liveStatusLine(log: string): LiveStatusLine {
   );
   const importFrames = imports.some((item) => item.result === "ok" && (item.frames > 0 || item.geometry.startsWith("header-") || item.geometry === "1280x960-stride2560" || item.geometry === "nonzero"));
   const importMappedEmpty = imports.some((item) => item.result === "ok" && item.frames === 0 && item.geometry === "none");
+  const exportBits = exports.map((item) => exportHebrew(item));
   let lead = anyData ? "יש ממצא בדוח." : "אין פריים על הערוץ השני.";
-  if (importFrames) lead = "ייבוא החזיר נתונים מהזיכרון.";
+  if (exports.some((item) => item.filled)) lead = "EXPORT: התמלא.";
+  else if (importFrames) lead = "ייבוא החזיר נתונים מהזיכרון.";
   else if (importMappedEmpty) lead = "ייבוא הצליח והזיכרון שנקרא היה אפסים.";
   else if (ctrls.length > 0) lead = "התקבלה הודעת בקרה.";
+  const joined = [...bits, ...exportBits].filter(Boolean).join(" · ");
   return {
-    text: `${lead} ${cam} ${bits.join(" · ")}. הורידו את הדוח ושלחו אותו.`,
+    text: `${lead} ${cam} ${joined}. הורידו את הדוח ושלחו אותו.`,
     kind: cameraUp ? "ok" : "warn",
   };
 }
@@ -346,6 +396,7 @@ export function liveHebrewSummary(log: string): string {
   const rows = parseLiveResults(log);
   const ctrls = parseLiveCtrls(log);
   const imports = parseLiveImports(log);
+  const exports = parseLiveExports(log);
   const lines = [
     "===== סיכום לכידה =====",
     cameraUp
@@ -378,6 +429,7 @@ export function liveHebrewSummary(log: string): string {
       `ייבוא MMID ${item.mmid} ${item.name} id=${item.id}: ${importResultHebrew(item.result)}, גודל=${item.size}, פריימים=${item.frames}, ${geometryHebrew(item.geometry)}.`,
     );
   }
+  for (const item of exports) lines.push(exportHebrew(item));
   if (liveReopened(log)) {
     lines.push("אחד הערוצים נסגר אחרי התשובה ונפתח מחדש להודעות ההמשך.");
   }

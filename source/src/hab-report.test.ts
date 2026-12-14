@@ -123,3 +123,16 @@ test("a failed import is still a control-reply finding", () => {
   assert.match(liveStatusLine(log).text, /התקבלה הודעת בקרה/);
   assert.match(liveHebrewSummary(log), /ייבוא נכשל/);
 });
+
+test("EXPORT handshake summary names the advertise that filled the buffer", () => {
+  const log = [
+    "camera_pid=5950",
+    "LIVE_RESULT mmid=201 open=ok vcid=0xc900011 export=ok exportid=25 payloads=1 header_changed=0 start_hit=u32-cmd-1 recv_blocked=1 followups=export-id-le reopened=0",
+    "LIVE_EXPORT mmid=201 filled=1 variant=type3-32 size=0x407000 exportid=41 reply_bytes=4 reply=01000000",
+    "LIVE_EXPORT mmid=202 filled=0 variant=none size=0x0 exportid=0 reply_bytes=0 reply=none",
+  ].join("\n");
+  const summary = liveHebrewSummary(log);
+  assert.match(summary, /EXPORT MMID 201: התמלא · type3-32 · size=0x407000 · exportid=41 · תשובה=01 00 00 00/);
+  assert.match(summary, /EXPORT MMID 202: נשאר ריק/);
+  assert.match(liveStatusLine(log).text, /EXPORT: התמלא/);
+});
