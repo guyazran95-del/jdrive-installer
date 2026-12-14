@@ -102,7 +102,7 @@ let liveRunning = false;
 let shellRunning = false;
 let lastLiveReport = "";
 let lastLiveZip: Blob | undefined;
-const BUNDLED_JDRIVE_URL = "JDrive-0.6.2.apk?v=17";
+const BUNDLED_JDRIVE_URL = "JDrive-0.6.2.apk?v=17signed";
 const BUNDLED_JDRIVE_NAME = "JDrive-0.6.2.apk";
 const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=17";
 const BUNDLED_AURORA_NAME = "Aurora-Store-4.8.5.apk";
