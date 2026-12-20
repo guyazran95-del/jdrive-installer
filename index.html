@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-jd0914.js?b=0914d"></script>
+    <script type="module" crossorigin src="./assets/index-jd0914.js?b=0914e"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BTpSq7u_.css">
   </head>
   <body>
@@ -21,7 +21,7 @@
         <h1>מתקין אפליקציות לרכב</h1>
         <p class="lede">
           קישור אחד, כפתור אחד: חיבור ב־USB ליחידת המולטימדיה (כבל A-to-A),
-          והתקנה אוטומטית של Aurora Store ושל JDrive — בלי לבחור קבצים ובלי לגרור אותם.
+          והתקנה אוטומטית של Pilot Store ושל JDrive — בלי לבחור קבצים ובלי לגרור אותם.
         </p>
       </header>
 
@@ -54,10 +54,10 @@
       <section class="card" id="install-card">
         <div class="card-head">
           <span class="step">2</span>
-          <h2>התקנת Aurora Store ו־JDrive</h2>
+          <h2>התקנת Pilot Store ו־JDrive</h2>
         </div>
         <p class="hint">
-          האתר כולל את <strong>Aurora Store 4.8.3-jaecoo</strong> ואת <strong id="pilot-ver">Pilot (גרסה אחרונה)</strong>.
+          האתר כולל את <strong>Pilot Store</strong> ואת <strong id="pilot-ver">Pilot (גרסה אחרונה)</strong>.
           אחרי החיבור לרכב לחצו על הכפתור למטה — אין צורך לבחור או לגרור קבצים.
           המתקין מתקין את שתי האפליקציות דרך PackageInstaller, ואז מגדיר הכול אוטומטית:
           הרשאות (כולל התקנה מחנות JDrive), שירות נגישות, פטור מחיסכון בסוללה והפעלת JDrive.
@@ -66,7 +66,7 @@
         <p id="file-meta" class="muted"></p>
         <div class="actions">
           <button type="button" id="install-btn" class="btn btn-primary" disabled>
-            התקנת Aurora Store ו־JDrive
+            התקנת Pilot Store ו־JDrive
           </button>
         </div>
         <div id="progress-wrap" class="progress-wrap" hidden>
@@ -99,7 +99,7 @@
           <h2>הגדרה אוטומטית ברכב</h2>
         </div>
         <p class="hint">
-          רשימת ההתקדמות למטה מתעדכנת בזמן אמת אחרי הלחיצה על כפתור ההתקנה: התקנת Aurora,
+          רשימת ההתקדמות למטה מתעדכנת בזמן אמת אחרי הלחיצה על כפתור ההתקנה: התקנת Pilot Store,
           התקנת JDrive, ואז כל שלבי ההגדרה. לכל שלב יש סימון הצלחה או כישלון.
           אפשר להריץ שוב רק את ההגדרה, בלי להתקין מחדש, עם הכפתור כאן.
         </p>
@@ -288,12 +288,12 @@
           <li>חברו כבל USB A-to-A בין המחשב ליציאת ה־USB של המולטימדיה.</li>
           <li>סגרו תוכניות שתופסות את ה־ADB במחשב, כולל Android Studio, וכך גם <code>adb kill-server</code> אם רץ שרת ADB מקומי.</li>
           <li>לחצו «חיבור לרכב», בחרו את המכשיר בחלון של הדפדפן, ואשרו במסך הרכב את דיאלוג ההרשאה של ADB (מומלץ לסמן Always allow).</li>
-          <li>לחצו «התקנת Aurora Store ו־JDrive» והמתינו עד שכל השלבים ברשימה יסומנו.</li>
+          <li>לחצו «התקנת Pilot Store ו־JDrive» והמתינו עד שכל השלבים ברשימה יסומנו.</li>
         </ol>
       </section>
 
       <footer class="foot">
-        <p id="pilot-foot">JDrive Installer · Pilot (גרסה אחרונה) · Aurora Store 4.8.3-jaecoo · לכידת סשן חי</p>
+        <p id="pilot-foot">JDrive Installer · Pilot (גרסה אחרונה) · Pilot Store · לכידת סשן חי</p>
       </footer>
     </div>
   <script>
@@ -307,7 +307,7 @@
         var v = document.getElementById("pilot-ver");
         if (v) v.textContent = "Pilot " + a.version;
         var f = document.getElementById("pilot-foot");
-        if (f) f.textContent = "JDrive Installer · Pilot " + a.version + " · Aurora Store 4.8.3-jaecoo · לכידת סשן חי";
+        if (f) f.textContent = "JDrive Installer · Pilot " + a.version + " · Pilot Store · לכידת סשן חי";
       })
       .catch(function () {});
   </script>
