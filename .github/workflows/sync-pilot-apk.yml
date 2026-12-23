@@ -1,0 +1,56 @@
+name: sync-pilot-apk
+
+# Keep a CORS-safe copy of the live Pilot APK on this GitHub Pages site.
+# jdrive-latest.json points at a GitHub release asset, which Chrome cannot fetch.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/10 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/sync-pilot-apk.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download catalog Pilot APK
+        run: |
+          set -euo pipefail
+          catalog="$(curl -fsSL "https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/jdrive-latest.json")"
+          version="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          url="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')"
+          sha="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"].lower())')"
+          size="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("size") or "")')"
+          echo "Catalog Pilot $version"
+          echo "URL $url"
+          echo "SHA256 $sha"
+          curl -fL --retry 4 --retry-delay 4 "$url" -o /tmp/JDrive-latest.apk
+          actual="$(sha256sum /tmp/JDrive-latest.apk | awk '{print $1}')"
+          bytes="$(wc -c < /tmp/JDrive-latest.apk | tr -d ' ')"
+          if [ "$actual" != "$sha" ]; then
+            echo "SHA-256 mismatch: got $actual want $sha" >&2
+            exit 1
+          fi
+          if [ -n "$size" ] && [ "$bytes" != "$size" ]; then
+            echo "Size mismatch: got $bytes want $size" >&2
+            exit 1
+          fi
+          if [ -f JDrive-latest.apk ]; then
+            current="$(sha256sum JDrive-latest.apk | awk '{print $1}')"
+            if [ "$current" = "$sha" ]; then
+              echo "JDrive-latest.apk already matches catalog $version"
+              exit 0
+            fi
+          fi
+          cp /tmp/JDrive-latest.apk JDrive-latest.apk
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add JDrive-latest.apk
+          git commit -m "installer: sync JDrive-latest.apk to Pilot ${version}"
+          git push

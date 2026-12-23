@@ -11,7 +11,7 @@
       href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&display=swap"
       rel="stylesheet"
     />
-    <script type="module" crossorigin src="./assets/index-jd0914.js?b=0914f"></script>
+    <script type="module" crossorigin src="./assets/index-jd0914.js?b=0964b"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BTpSq7u_.css">
   </head>
   <body>
@@ -57,7 +57,7 @@
           <h2>התקנת Pilot Store ו־JDrive</h2>
         </div>
         <p class="hint">
-          האתר כולל את <strong>Pilot Store</strong> ואת <strong id="pilot-ver">Pilot (גרסה אחרונה)</strong>.
+          האתר כולל את <strong>Pilot Store</strong> ואת <strong id="pilot-ver">Pilot (טוען מהקטלוג החי)</strong>.
           אחרי החיבור לרכב לחצו על הכפתור למטה — אין צורך לבחור או לגרור קבצים.
           המתקין מתקין את שתי האפליקציות דרך PackageInstaller, ואז מגדיר הכול אוטומטית:
           הרשאות (כולל התקנה מחנות JDrive), שירות נגישות, פטור מחיסכון בסוללה והפעלת JDrive.
@@ -297,19 +297,8 @@
       </footer>
     </div>
   <script>
-    // Always show the newest Pilot version from the live store catalog, so the page
-    // never carries a stale number. Install always pushes the rolling latest APK.
-    fetch("https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/jdrive/apps.json", { cache: "no-store" })
-      .then(function (r) { return r.json(); })
-      .then(function (d) {
-        var a = (d.apps || []).find(function (x) { return x.package === "com.azran.jdrive"; });
-        if (!a || !a.version) return;
-        var v = document.getElementById("pilot-ver");
-        if (v) v.textContent = "Pilot " + a.version;
-        var f = document.getElementById("pilot-foot");
-        if (f) f.textContent = "JDrive Installer · Pilot " + a.version + " · Pilot Store · לכידת סשן חי";
-      })
-      .catch(function () {});
+    // Version labels are set by the installer after it downloads the Pilot APK
+    // named in jdrive-latest.json and verifies the catalog sha256.
   </script>
   </body>
 </html>
