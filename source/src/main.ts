@@ -102,13 +102,20 @@ let liveRunning = false;
 let shellRunning = false;
 let lastLiveReport = "";
 let lastLiveZip: Blob | undefined;
-const BUNDLED_JDRIVE_URL = "JDrive-0.6.2.apk?v=17signed";
-const BUNDLED_JDRIVE_NAME = "JDrive-0.6.2.apk";
-const BUNDLED_AURORA_URL = "Aurora-Store-4.8.5.apk?v=17";
-const BUNDLED_AURORA_NAME = "Aurora-Store-4.8.5.apk";
-const BUNDLED_LABEL = "Aurora Store 4.8.5 + JDrive 0.6.2";
+const PILOT_CATALOG_URL =
+  "https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/jdrive-latest.json";
+const BUNDLED_AURORA_URL = "Pilot-Store-4.8.3.apk?v=18";
+const BUNDLED_AURORA_NAME = "Pilot-Store-4.8.3.apk";
 let bundledJdrive: File | undefined;
 let bundledAurora: File | undefined;
+
+interface PilotCatalog {
+  version: string;
+  versionCode?: number;
+  url: string;
+  sha256: string;
+  size?: number;
+}
 
 const hebrew: Record<string, string> = {
   "insecure-context":
@@ -228,19 +235,97 @@ async function loadBundledFile(urlPath: string, name: string): Promise<File> {
   return new File([blob], name, { type: "application/vnd.android.package-archive" });
 }
 
+function setPilotLabels(version?: string) {
+  const verEl = document.querySelector("#pilot-ver");
+  const footEl = document.querySelector("#pilot-foot");
+  if (verEl) verEl.textContent = version ? `Pilot ${version}` : "Pilot (טוען מהקטלוג החי)";
+  if (footEl) {
+    footEl.textContent = version
+      ? `JDrive Installer · Pilot ${version} · Pilot Store · לכידת סשן חי`
+      : "JDrive Installer · Pilot · Pilot Store · לכידת סשן חי";
+  }
+}
+
+async function sha256Hex(buf: ArrayBuffer): Promise<string> {
+  const hash = await crypto.subtle.digest("SHA-256", buf);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function loadPilotCatalog(): Promise<PilotCatalog> {
+  const res = await fetch(`${PILOT_CATALOG_URL}?t=${Date.now()}`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`jdrive-latest.json: HTTP ${res.status}`);
+  const data = (await res.json()) as PilotCatalog;
+  if (!data?.version || !data.url || !data.sha256) {
+    throw new Error("jdrive-latest.json חסר version/url/sha256");
+  }
+  return data;
+}
+
+function pilotCandidateUrls(catalog: PilotCatalog): string[] {
+  const version = encodeURIComponent(catalog.version);
+  const sha = encodeURIComponent(catalog.sha256.toLowerCase());
+  return [
+    ...new Set([
+      new URL(`JDrive-latest.apk?v=${version}&sha=${sha}`, document.baseURI).href,
+      new URL(`JDrive-${catalog.version}.apk?sha=${sha}`, document.baseURI).href,
+      `https://raw.githubusercontent.com/guyazran95-del/jdrive-installer/main/JDrive-latest.apk?sha=${sha}`,
+      "https://cdn.jsdelivr.net/gh/guyazran95-del/jdrive-installer@main/JDrive-latest.apk",
+      catalog.url,
+      `https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/JDrive.apk?sha=${sha}`,
+    ]),
+  ];
+}
+
+async function loadPilotApk(catalog: PilotCatalog): Promise<File> {
+  const want = catalog.sha256.toLowerCase();
+  const errors: string[] = [];
+  for (const url of pilotCandidateUrls(catalog)) {
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        errors.push(`${url}: HTTP ${res.status}`);
+        continue;
+      }
+      const buf = await res.arrayBuffer();
+      if (catalog.size && buf.byteLength !== Number(catalog.size)) {
+        errors.push(`${url}: size ${buf.byteLength}`);
+        continue;
+      }
+      const sha = await sha256Hex(buf);
+      if (sha !== want) {
+        errors.push(`${url}: sha256 mismatch`);
+        continue;
+      }
+      return new File([buf], `JDrive-${catalog.version}.apk`, {
+        type: "application/vnd.android.package-archive",
+      });
+    } catch (error) {
+      errors.push(`${url}: ${errorMessage(error)}`);
+    }
+  }
+  throw new Error(
+    `לא ניתן להוריד את Pilot ${catalog.version} עם sha256 תואם לקטלוג. ${errors.join(" | ")}`,
+  );
+}
+
 async function loadBundledApk(): Promise<void> {
   try {
+    setPilotLabels();
+    const catalog = await loadPilotCatalog();
+    setPilotLabels(catalog.version);
     const [aurora, jdrive] = await Promise.all([
       loadBundledFile(BUNDLED_AURORA_URL, BUNDLED_AURORA_NAME),
-      loadBundledFile(BUNDLED_JDRIVE_URL, BUNDLED_JDRIVE_NAME),
+      loadPilotApk(catalog),
     ]);
     bundledAurora = aurora;
     bundledJdrive = jdrive;
-    fileLabel.textContent = BUNDLED_LABEL;
-    fileMeta.textContent = `Aurora ${formatBytes(aurora.size)} · JDrive ${formatBytes(jdrive.size)} · הכלול באתר (v17)`;
+    fileLabel.textContent = `Pilot Store + Pilot ${catalog.version}`;
+    fileMeta.textContent = `Pilot Store ${formatBytes(aurora.size)} · Pilot ${catalog.version} (קוד ${catalog.versionCode ?? "?"}) ${formatBytes(jdrive.size)} · מאומת מול jdrive-latest.json`;
+    setPilotLabels(catalog.version);
   } catch (error) {
     fileLabel.textContent = "לא נמצאו האפליקציות הכלולות באתר";
     fileMeta.textContent = errorMessage(error);
+    setPilotLabels();
   }
   setInstallEnabled();
 }
