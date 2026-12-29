@@ -28,11 +28,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Download catalog Pilot APK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           # The contents API is not subject to the 5-minute raw.githubusercontent cache.
-          catalog="$(curl -fsSL -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" \
-            "https://api.github.com/repos/guyazran95-del/-azrancontrol-releases/contents/jdrive-latest.json?ref=main&t=$(date +%s)")"
+          # Unauthenticated API calls from Actions are often rejected with 403.
+          catalog="$(curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" \
+            "https://api.github.com/repos/guyazran95-del/-azrancontrol-releases/contents/jdrive-latest.json?ref=main" \
+            || curl -fsSL "https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/jdrive-latest.json?t=$(date +%s)")"
           version="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
           url="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')"
           sha="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"].lower())')"
