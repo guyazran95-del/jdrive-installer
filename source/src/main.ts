@@ -270,6 +270,7 @@ function pilotCandidateUrls(catalog: PilotCatalog): string[] {
       new URL(`JDrive-${catalog.version}.apk?sha=${sha}`, document.baseURI).href,
       `https://guyazran95-del.github.io/jdrive-installer/JDrive-latest.apk?sha=${sha}`,
       `https://raw.githubusercontent.com/guyazran95-del/jdrive-installer/main/JDrive-latest.apk?sha=${sha}`,
+      `https://cdn.jsdelivr.net/gh/guyazran95-del/jdrive-installer@main/JDrive-latest.apk?sha=${sha}`,
       `https://guyazran95-del.github.io/-azrancontrol-releases/JDrive-${catalog.version}.apk?sha=${sha}`,
       `https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/JDrive-${catalog.version}.apk?sha=${sha}`,
       `https://guyazran95-del.github.io/-azrancontrol-releases/JDrive.apk?sha=${sha}`,

@@ -2,8 +2,12 @@ name: sync-pilot-apk
 
 # Keep a CORS-safe copy of the live Pilot APK on this GitHub Pages site.
 # jdrive-latest.json points at a GitHub release asset, which Chrome cannot fetch.
+# Scheduled runs are a backup. A Pilot publish must also dispatch this workflow
+# (repository_dispatch: pilot-published) so the site does not wait on the cron.
 on:
   workflow_dispatch:
+  repository_dispatch:
+    types: [pilot-published]
   schedule:
     - cron: "*/10 * * * *"
   push:
@@ -14,6 +18,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sync-pilot-apk
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
@@ -22,7 +30,9 @@ jobs:
       - name: Download catalog Pilot APK
         run: |
           set -euo pipefail
-          catalog="$(curl -fsSL "https://raw.githubusercontent.com/guyazran95-del/-azrancontrol-releases/main/jdrive-latest.json")"
+          # The contents API is not subject to the 5-minute raw.githubusercontent cache.
+          catalog="$(curl -fsSL -H "Accept: application/vnd.github.raw" -H "Cache-Control: no-cache" \
+            "https://api.github.com/repos/guyazran95-del/-azrancontrol-releases/contents/jdrive-latest.json?ref=main&t=$(date +%s)")"
           version="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
           url="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["url"])')"
           sha="$(printf '%s' "$catalog" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha256"].lower())')"
